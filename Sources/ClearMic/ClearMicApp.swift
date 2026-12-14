@@ -4,21 +4,13 @@ import AVFoundation
 import Combine
 import CClearMic
 
-struct AudioDevice: Identifiable, Equatable {
-    let id: UInt32
-    let uid: String
-    let name: String
-    let inputs: Int
-    let outputs: Int
-    let rate: Double
-    let isHardware: Bool
-    let isBlackHole: Bool
-}
-
 @MainActor
 final class AppModel: ObservableObject {
     private let engine: OpaquePointer?
+    private let systemMicrophone = SystemMicrophoneRouting()
     private var timer: AnyCancellable?
+    private var terminationObserver: AnyCancellable?
+    private var quitting = false
     private var ticks = 0
     private var activeInput: AudioDevice?
     private var activeOutput: AudioDevice?
@@ -28,9 +20,32 @@ final class AppModel: ObservableObject {
     private var lastOutputAt = Date()
     private var startGeneration = 0
     @Published var devices: [AudioDevice] = []
-    @Published var inputUID = "" { didSet { UserDefaults.standard.set(inputUID, forKey: "inputUID"); channel = 0 } }
+    @Published private(set) var inputSelection = InputSelection() {
+        didSet {
+            UserDefaults.standard.set(inputSelection.uid, forKey: "inputUID")
+            UserDefaults.standard.set(inputSelection.name, forKey: "inputName")
+            UserDefaults.standard.set(inputSelection.channel, forKey: "inputChannel")
+        }
+    }
     @Published var outputUID = "" { didSet { UserDefaults.standard.set(outputUID, forKey: "outputUID") } }
-    @Published var channel = 0
+    var inputUID: String {
+        get { inputSelection.uid }
+        set { inputSelection.choose(uid: newValue, from: inputs) }
+    }
+    var channel: Int {
+        get { inputSelection.channel }
+        set { inputSelection.channel = max(0, newValue) }
+    }
+    // Off until explicitly chosen. Remembering the choice does not change any
+    // system setting on launch: routing starts only after the user presses Start.
+    @Published var useSystemMicrophone = false {
+        didSet {
+            UserDefaults.standard.set(useSystemMicrophone, forKey: "useSystemMicrophone")
+            if oldValue != useSystemMicrophone && running { applySystemMicrophonePreference() }
+        }
+    }
+    @Published var systemInputName = "Checking…"
+    @Published var needsSystemRestore = false
     @Published var running = false
     @Published var starting = false
     @Published var message = "Choose your microphone, then start."
@@ -46,14 +61,17 @@ final class AppModel: ObservableObject {
     @Published var queuedMS = 0.0
     var inputs: [AudioDevice] { devices.filter(\.isHardware) }
     var outputs: [AudioDevice] { devices.filter(\.isBlackHole) }
-    var selectedInput: AudioDevice? { inputs.first { $0.uid == inputUID } }
+    var selectedInput: AudioDevice? { inputSelection.device(in: inputs) }
     var selectedOutput: AudioDevice? { outputs.first { $0.uid == outputUID } }
-    var canStart: Bool { engine != nil && selectedInput != nil && selectedOutput != nil && !starting }
+    var canStart: Bool { engine != nil && selectedInput != nil && selectedOutput != nil && !starting && !needsSystemRestore }
 
     init() {
         engine = cm_engine_create()
-        inputUID = UserDefaults.standard.string(forKey: "inputUID") ?? ""
+        inputSelection = InputSelection(uid: UserDefaults.standard.string(forKey: "inputUID") ?? "",
+                                        name: UserDefaults.standard.string(forKey: "inputName") ?? "",
+                                        channel: UserDefaults.standard.integer(forKey: "inputChannel"))
         outputUID = UserDefaults.standard.string(forKey: "outputUID") ?? ""
+        useSystemMicrophone = UserDefaults.standard.bool(forKey: "useSystemMicrophone")
         if UserDefaults.standard.object(forKey: "threshold") != nil {
             threshold = min(-10, max(-80, UserDefaults.standard.double(forKey: "threshold")))
         }
@@ -61,14 +79,19 @@ final class AppModel: ObservableObject {
             gateEnabled = UserDefaults.standard.bool(forKey: "gateEnabled")
         }
         refreshDevices()
+        updateSystemInputStatus()
         pushControls()
         if engine == nil { errorMessage = "ClearMic could not allocate its audio buffers." }
         timer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect().sink { [weak self] _ in
             self?.poll()
         }
+        terminationObserver = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in self?.stop() }
     }
     deinit {
         timer?.cancel()
+        terminationObserver?.cancel()
+        try? systemMicrophone.disable()
         cm_engine_destroy(engine)
     }
     func refreshDevices() {
@@ -91,9 +114,8 @@ final class AppModel: ObservableObject {
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if found != devices { devices = found }
         if !running && !starting {
-            if !inputs.contains(where: { $0.uid == inputUID }) { inputUID = inputs.first?.uid ?? "" }
+            inputSelection.refresh(from: inputs)
             if !outputs.contains(where: { $0.uid == outputUID }) { outputUID = outputs.first?.uid ?? "" }
-            if let input = selectedInput, channel >= input.inputs { channel = 0 }
         }
     }
     func pushControls() {
@@ -132,21 +154,58 @@ final class AppModel: ObservableObject {
             self.lastInputAt = Date(); self.lastOutputAt = Date()
             self.running = true
             self.message = "Processing locally → \(output.name)"
+            self.applySystemMicrophonePreference()
         }
     }
     func stop(reason: String? = nil) {
         startGeneration += 1
         starting = false
+        var restoreError: String?
+        do { try systemMicrophone.disable() }
+        catch { restoreError = error.localizedDescription }
         cm_engine_stop(engine)
         running = false
         activeInput = nil; activeOutput = nil
         inputDB = -100; outputDB = -100; queuedMS = 0
         message = "Stopped."
         if let reason { errorMessage = reason }
+        if let restoreError {
+            errorMessage = [reason, restoreError].compactMap { $0 }.joined(separator: " ")
+        }
+        updateSystemInputStatus()
+    }
+    private func applySystemMicrophonePreference() {
+        do {
+            if useSystemMicrophone, running, let output = activeOutput {
+                try systemMicrophone.enable(blackHole: output)
+            } else {
+                try systemMicrophone.disable()
+            }
+            updateSystemInputStatus()
+        } catch {
+            stop(reason: error.localizedDescription)
+            useSystemMicrophone = false
+        }
+    }
+    private func updateSystemInputStatus() {
+        systemInputName = (try? systemMicrophone.currentInput().name) ?? "Unavailable"
+        needsSystemRestore = systemMicrophone.needsRestore
+    }
+    func restoreSystemInput() {
+        do { try systemMicrophone.retryRestore(); errorMessage = nil }
+        catch { errorMessage = error.localizedDescription }
+        updateSystemInputStatus()
     }
     private func poll() {
         ticks += 1
         if ticks % 20 == 0 { refreshDevices() }
+        if ticks % 10 == 0 {
+            if systemMicrophone.needsRestore {
+                do { try systemMicrophone.disable() }
+                catch { errorMessage = error.localizedDescription }
+            }
+            updateSystemInputStatus()
+        }
         guard running else { return }
         let stats = cm_engine_stats(engine)
         inputDB = stats.input_db; outputDB = stats.output_db
@@ -167,13 +226,35 @@ final class AppModel: ObservableObject {
         if ticks % 10 == 0, let input = activeInput, let output = activeOutput {
             if cm_device_unchanged(input.id, input.rate) == 0 || cm_device_unchanged(output.id, output.rate) == 0 {
                 stop(reason: "An audio device disconnected or its sample rate changed. Select your devices and start again.")
+                return
+            }
+            do { try systemMicrophone.reconcile(); updateSystemInputStatus() }
+            catch {
+                stop(reason: error.localizedDescription)
+                useSystemMicrophone = false
             }
         }
     }
     func openPrivacySettings() {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!)
     }
-    func quit() { stop(); NSApplication.shared.terminate(nil) }
+    func quit() {
+        guard !quitting else { return }
+        quitting = true
+        stop()
+        Task {
+            // Give Core Audio time to apply/confirm an asynchronous restore.
+            for _ in 0..<6 where systemMicrophone.needsRestore {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                do { try systemMicrophone.disable() }
+                catch { errorMessage = error.localizedDescription; break }
+                updateSystemInputStatus()
+            }
+            quitting = false
+            guard !systemMicrophone.needsRestore else { return }
+            NSApplication.shared.terminate(nil)
+        }
+    }
 }
 
 struct LevelMeter: View {
@@ -215,10 +296,13 @@ struct ClearMicView: View {
                     .accessibilityLabel(model.running ? "Running" : "Stopped")
             }
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Microphone", selection: $model.inputUID) {
-                    if model.inputs.isEmpty { Text("No hardware input available").tag("") }
+                Picker("Input device", selection: $model.inputUID) {
+                    Text("Choose a microphone…").tag("")
+                    if !model.inputUID.isEmpty && model.selectedInput == nil {
+                        Text("\(model.inputSelection.displayName) (unavailable)").tag(model.inputUID).disabled(true)
+                    }
                     ForEach(model.inputs) { Text($0.name).tag($0.uid) }
-                }
+                }.help("Pinned to this device. Connecting headphones will not select a different input.")
                 if let input = model.selectedInput, input.inputs > 1 {
                     Picker("Input channel", selection: $model.channel) {
                         ForEach(0..<input.inputs, id: \.self) { Text("Channel \($0 + 1)").tag($0) }
@@ -237,6 +321,21 @@ struct ClearMicView: View {
                     Button("Refresh") { model.refreshDevices() }.controlSize(.small)
                 }
             }.disabled(model.running || model.starting)
+            if !model.inputUID.isEmpty && model.selectedInput == nil {
+                Text("Your selected input is unavailable. Reconnect it or choose another input device.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle("Use ClearMic as system microphone", isOn: $model.useSystemMicrophone)
+                    .disabled(model.starting || model.needsSystemRestore)
+                Text("While processing, keeps the Mac’s input on BlackHole, even when headphones connect. Restores the previous input on Stop. Apps with their own microphone selection must use BlackHole.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("Mac microphone: \(model.systemInputName)")
+                    .font(.caption).foregroundStyle(.secondary)
+                if model.needsSystemRestore {
+                    Button("Retry restoring previous microphone") { model.restoreSystemInput() }.font(.caption)
+                }
+            }
             Divider()
             LevelMeter(title: "Microphone input", level: model.inputDB)
             LevelMeter(title: "BlackHole output", level: model.outputDB)
@@ -298,5 +397,10 @@ struct ClearMicApp: App {
         Window("ClearMic", id: "dashboard") {
             ScrollView { ClearMicView().environmentObject(model) }.frame(width: 440, height: 680)
         }.windowResizability(.contentSize)
+            .commands {
+                CommandGroup(replacing: .appTermination) {
+                    Button("Quit ClearMic") { model.quit() }.keyboardShortcut("q")
+                }
+            }
     }
 }

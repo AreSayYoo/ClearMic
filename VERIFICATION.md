@@ -1,4 +1,4 @@
-# ClearMic verification — December 13, 2026
+# ClearMic 0.2 verification — December 13, 2026
 
 ## Verified in this development session
 
@@ -9,8 +9,8 @@
 - BlackHole2ch.driver, JumpAudio.driver and JumpAudioMic.driver installed under
   `/Library/Audio/Plug-Ins/HAL`. Installation was checked read-only.
 - Swift/SwiftUI app compiled for arm64 with macOS 13 deployment target.
-- C/C++ core and probe compiled; two release test suites passed (core and actual
-  callback/worker integration). The final DSP revision also passed 10-minute
+- C/C++ core, probe and Swift app compiled; three test suites passed (core,
+  actual callback/worker integration, and Swift device routing). The DSP passed 10-minute
   simulated clock-drift cases at ±500 and ±1000 ppm across several rates.
 - Concurrent SPSC FIFO ordering/overflow/wrap, sinc rate/phase/amplitude and
   downsampling alias suppression, gate hold/release, RNNoise silence/noise and
@@ -28,9 +28,20 @@
 - Packaged `ClearMic.zip` extracted into a separate temporary directory and
   passed `codesign --verify --strict`. Identifier `com.local.clearmic`, local
   ad-hoc signature, sealed resources and bound microphone usage description.
-- Source audit: no `AudioObjectSetPropertyData` call or default-device property
-  write. Device properties are read; routing changes are confined to this app’s
-  explicitly selected AudioUnit instances. No system audio defaults were changed.
+- All 46 Swift device-routing checks passed. Selection tests cover APM arrival, transient
+  empty lists, disconnect, saved state on relaunch, reconnect with a new numeric
+  ID, name changes and input channel preservation.
+- Swift system-routing tests inject mock devices: no writes on creation, reads
+  or ordinary Stop; explicit opt-in selects only BlackHole; APM/default changes
+  are corrected while opted in; the previous input snapshot survives repeated
+  enable; Stop requests and confirms restoration. Async enable/restore, immediate
+  opt-out before an enable completes, external choices, failed writes, missing
+  devices and bounded recovery are also exercised.
+- Source audit: the only system-default writer is the Swift control-thread
+  backend’s default-input setter, reached through the opt-in routing controller.
+  There are no default-output/system-output writes. Real device changes are not
+  exercised by tests; they use the mock backend. No system defaults were changed
+  on the actual Mac during development.
 
 ## Unverified or blocked here
 
@@ -38,21 +49,24 @@
   Reading all three default-device IDs returned zero. This does not establish
   whether the physical Mac has a connected interface or a working BlackHole
   device in its normal interactive login session.
-- Desktop inspection/launch attempts timed out, including an attempt using a
-  separately extracted, signature-verified app. Visible UI operation and a
-  successful interactive launch could not be observed. We do not claim a GUI
-  smoke-test pass or that ClearMic is currently running.
+- Earlier desktop inspection/launch attempts timed out, including an attempt
+  using a separately extracted, signature-verified 0.1 app. Desktop access has
+  not been established for 0.2; its visible UI and a successful interactive
+  launch remain unverified. We do not claim a GUI smoke-test pass or that
+  ClearMic is currently running.
 - Microphone allow/deny prompts, actual AUHAL initialization/start on the user’s
   devices, input channel selection, audible output, CPU under everyday load,
   prolonged physical clock stability and physical latency remain unverified.
-- Memory/undefined-behavior sanitizer builds compiled, but both instrumented
-  test suites timed out in this environment (with `/bin/ps: Operation not
+- The earlier 0.1 memory/undefined-behavior sanitizer builds compiled, but both
+  instrumented C/C++ suites timed out here (with `/bin/ps: Operation not
   permitted` diagnostics). A separate instrumented run also stalled and was
   interrupted. Sanitizer checks are **not** recorded as passing. Repeat the
   README’s optional checks from a normal local developer session.
 - No live Jump Desktop session was available. End-to-end microphone forwarding,
   the installed version’s input selector and remote meeting compatibility are
-  unverified. Jump may require a default-input change if it lacks a selector;
-  that change was not performed and needs separate user consent.
+  unverified. The new opt-in system-microphone control provides a default-input
+  route if Jump lacks a selector, but actual system/default restoration and APM
+  connection behavior have only been tested with mock devices. The checkbox has
+  not been enabled on the physical Mac during development.
 
 The README includes the physical microphone and Jump Desktop acceptance tests.

@@ -1,9 +1,11 @@
-# ClearMic 0.1
+# ClearMic 0.2
 
 A native Swift/SwiftUI macOS menu bar app for local microphone noise suppression.
 The app routes a chosen hardware input channel through RNNoise and an adjustable
-noise gate to BlackHole 2ch. It never changes the Mac’s default audio devices,
-records audio, uploads audio, or starts capturing automatically.
+noise gate to BlackHole 2ch. Its optional **Use ClearMic as system microphone**
+control keeps the Mac’s default input on BlackHole while processing. It changes
+that default only after you opt in and start processing. It never changes default
+outputs, records audio, uploads audio, or starts capturing automatically.
 
 ## Build and open
 
@@ -42,7 +44,7 @@ inside the ZIP does not carry that metadata.
 
 ## First use
 
-1. Connect the NT1/audio interface. Select its hardware input in ClearMic. If the
+1. Connect the NT1/audio interface. Select it under **Input device** in ClearMic. If the
    interface has multiple channels, select the channel with the NT1 connected
    (usually Channel 1). ClearMic deliberately does not treat virtual/aggregate
    devices as hardware microphones.
@@ -63,10 +65,43 @@ inside the ZIP does not carry that metadata.
    and the gate; mute still applies. **Stop** releases both audio units and clears
    the queues. Starting is always manual, including after reconnect or sleep.
 
-ClearMic remembers the device UIDs, gate threshold and gate-enabled setting. It
-does not remember Start or Bypass. If a saved device is missing while stopped,
-the first available compatible device is selected visibly. There is no automatic
-switch to a different microphone during processing.
+ClearMic remembers the selected input UID and channel, gate threshold and
+gate-enabled setting. It does not remember Start or Bypass. Input selection is
+explicit: connecting APM/AirPods or another device cannot replace your chosen
+mic. A disconnected input stays selected and is shown as unavailable; Start is
+disabled until it returns or you choose another device. A reconnect with a new
+Core Audio device ID is matched by its stable UID.
+
+## Keep the Mac’s microphone on ClearMic
+
+ClearMic’s physical **Input device** and the Mac’s **default microphone** are
+separate settings. Use your NT1/interface as ClearMic’s source, and BlackHole as
+the destination for apps to receive the processed signal.
+
+Enable **Use ClearMic as system microphone**, then press **Start**. This explicitly
+authorizes ClearMic to make BlackHole 2ch the Mac’s default input while it is
+processing. It checks once per second and requests BlackHole again if connecting
+APM/AirPods or another app changes that default. The displayed **Mac microphone**
+is read from the system, so it may briefly show another device before a change
+takes effect. Routing changes are not instantaneous and are not a guarantee that
+every application follows the new default. Apps with a fixed microphone choice
+must still select BlackHole in their own settings.
+
+This option starts off and remembers an explicit choice for later launches.
+Opening ClearMic alone does not change the system input, even with the option
+remembered; processing must be started manually. Turning the option off, Stop,
+or normal Quit requests restoration of the input used before the option was
+enabled. Restoration is verified on a subsequent read. If a different input has
+already been chosen outside ClearMic, it is preserved. If restoration fails or
+the previous device is unavailable, the app keeps the recovery information and
+offers **Retry restoring previous microphone**; you can also choose an input in
+System Settings → Sound → Input. Normal Quit waits briefly for restoration and
+stays open with an explanation if it cannot finish. Repeated conflicting default
+changes are bounded rather than fought indefinitely.
+
+Force Quit, a crash, shutdown, or sudden device loss may leave BlackHole selected.
+Choose an available microphone manually in Sound settings in that case. Default
+speaker/system-output selections are never changed by this feature.
 
 ## Audio architecture
 
@@ -133,7 +168,11 @@ resampling rate/amplitude/phase and alias rejection, gate envelopes, RNNoise
 silence/noise/amplitude handling, bypass, independent clock recovery, invalid
 routes and repeated stop, actual output callbacks, immediate mute, stereo
 duplication, underrun zero-fill/re-prime, and the actual processing worker with
-irregular input blocks at multiple rates.
+irregular input blocks at multiple rates. The Swift device-routing suite uses a
+fake backend to test explicit input selection, APM connection, missing/reconnected
+devices, opt-in enforcement, no writes while opted out, restoration, asynchronous
+property updates, external choices, unavailable devices and bounded failures.
+These tests never modify the Mac’s real default input.
 
 Optional memory/undefined-behavior checks on a normal local developer session:
 
@@ -164,8 +203,15 @@ With headphones and a local recorder that can choose BlackHole 2ch:
 4. Check permission denial/recovery in a fresh local build. Measure actual
    input-to-recorder latency with a loopback or clap test; synthetic benchmark
    speed is not capture-to-output latency.
-5. Check that the Mac’s default input, output and system output selections are
-   unchanged. ClearMic has no code path that writes these properties.
+5. With **Use ClearMic as system microphone** off, check that all system defaults
+   stay unchanged. Choose your NT1/interface, then connect APM/AirPods: ClearMic’s
+   input must stay pinned. Disconnect the interface and confirm no fallback is
+   chosen and Start is disabled.
+6. Separately opt into **Use ClearMic as system microphone**, Start, and verify
+   that System Settings → Sound → Input shows BlackHole. Connect APM/AirPods and
+   confirm BlackHole is requested again within the next poll. Stop or turn off
+   the option and verify restoration of the prior input. Test a missing prior
+   device and the retry action. Default output/system-output must stay unchanged.
 
 ## Jump Desktop acceptance test — still required
 
@@ -182,8 +228,10 @@ then choose the forwarded microphone in the remote meeting app. Compare mute,
 Bypass and processing from the far end, and check reconnect and latency.
 
 If Jump only forwards the Mac’s default input and has no explicit device
-selector, stop there: changing the default input would require your separate
-consent. This implementation and its tests do not make that change.
+selector, the optional **Use ClearMic as system microphone** control is the
+opt-in path for forwarding BlackHole. Test from the remote end after enabling
+it and starting ClearMic. No real default-device change was made during this
+development session; the new behavior still needs hardware/Jump verification.
 
 ## Scope
 
