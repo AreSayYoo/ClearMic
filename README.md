@@ -7,6 +7,39 @@ control keeps the Mac’s default input on BlackHole while processing. It change
 that default only after you opt in and start processing. It never changes default
 outputs, records audio, uploads audio, or starts capturing automatically.
 
+## Install and update with Homebrew
+
+One-time setup on Apple Silicon:
+
+```sh
+brew tap aresayyoo/clearmic https://github.com/AreSayYoo/ClearMic.git
+brew install --cask aresayyoo/clearmic/clearmic
+```
+
+Quit ClearMic before upgrading. For later published versions:
+
+```sh
+brew update
+brew upgrade --cask aresayyoo/clearmic/clearmic
+```
+
+Open ClearMic from Applications after installing/upgrading. Ordinary upgrades
+keep its settings. If an older manually copied ClearMic.app is already in
+Applications, quit it and move that copy to Trash once before the first Homebrew
+installation. Homebrew manages later replacements; do not use `--force` to
+overwrite an unknown app. `--adopt` is also available when the existing bundle
+is identical to the release being installed.
+
+The same public repository serves as the tap via its explicit Git URL. Release
+ZIPs have versioned URLs and pinned SHA-256 checksums. The cask does not install
+drivers, open the app, or change audio settings. Install BlackHole 2ch separately
+if needed. This is an Apple Silicon development build, locally ad-hoc signed
+and not notarized; Homebrew does not provide Apple signing/notarization, and
+macOS may ask for approval or renewed microphone access after an update.
+
+To build from source instead, follow the steps below. Maintainer instructions
+for publishing later Homebrew versions are in `RELEASING.md`.
+
 ## Build and open
 
 Requires macOS 13+, Apple command line tools/Xcode, CMake and make. BlackHole 2ch
