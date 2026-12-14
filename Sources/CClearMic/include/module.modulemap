@@ -1,0 +1,4 @@
+module CClearMic {
+  header "ClearMic.h"
+  export *
+}
