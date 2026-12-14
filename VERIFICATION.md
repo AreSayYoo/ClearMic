@@ -70,3 +70,17 @@
   not been enabled on the physical Mac during development.
 
 The README includes the physical microphone and Jump Desktop acceptance tests.
+
+## Homebrew distribution
+
+- Published GitHub release `v0.2.0` with the signed `ClearMic.zip` asset.
+- Homebrew 7.0.21’s own cask loader parsed `Casks/clearmic.rb` and resolved its
+  version, URL, SHA-256 and application artifact. Ruby syntax and the maintainer
+  script’s archive/version/architecture/checksum checks passed.
+- Downloaded the public release URL without authentication and verified its
+  SHA-256 against the cask, bundle identifier/version and strict code signature.
+  GitHub reports the same asset digest. The cask supports Apple Silicon only.
+- A full Homebrew install/upgrade was not performed. The existing 0.1.0 app in
+  Applications was left in place; no audio devices/defaults or login items were
+  changed. First-time migration and interactive macOS trust/microphone prompts
+  remain to be checked locally. The app is not Developer ID signed/notarized.
