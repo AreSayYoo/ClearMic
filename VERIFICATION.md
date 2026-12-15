@@ -88,16 +88,16 @@ The README includes the physical microphone and Jump Desktop acceptance tests.
 
 ## Homebrew distribution
 
-- Previous release `v0.2.0` was published and its public download verified.
-  Version 0.3.0 is prepared using the same cask/versioned-archive process; its
-  publication and public download will be verified before delivery.
-- Homebrew 7.0.21’s own cask loader parsed `Casks/clearmic.rb` and resolved its
-  version, URL, SHA-256 and application artifact. Ruby syntax and the maintainer
-  script’s archive/version/architecture/checksum checks passed.
+- Published release `v0.3.0` with its signed `ClearMic.zip`. The cask now points
+  to this release, with SHA-256
+  `9a4c117f10786fbc11f9bf7c0c111f3ab843cecdcc8c30067b88cc1243169c81`.
+- The cask structure was previously parsed with Homebrew 7.0.21’s own loader.
+  Its 0.3 version/checksum update passed Ruby syntax and the maintainer script’s
+  archive/version/architecture/checksum checks.
 - Downloaded the public release URL without authentication and verified its
   SHA-256 against the cask, bundle identifier/version and strict code signature.
   GitHub reports the same asset digest. The cask supports Apple Silicon only.
-- A full Homebrew install/upgrade was not performed. The existing 0.1.0 app in
+- A full Homebrew install/upgrade was not performed. The existing app in
   Applications was left in place; no audio devices/defaults or login items were
   changed. First-time migration and interactive macOS trust/microphone prompts
   remain to be checked locally. The app is not Developer ID signed/notarized.
