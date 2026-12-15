@@ -1,5 +1,6 @@
 #include "ClearMic.h"
 #include "DSP.hpp"
+#include "Calibration.hpp"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -102,12 +103,30 @@ struct CMEngine {
     cm::Ring<16384> inputRing, outputRing;
     std::array<float, maxFrames> capture{};
     std::atomic<bool> running{false}, primed{false}, mute{false}, bypass{false}, gateOn{true};
+    std::atomic<bool> highPassOn{false};
     std::atomic<float> gateDB{-45}, inputDB{-100}, outputDB{-100}, speech{0};
+    std::atomic<float> inputPeakDB{-100};
+    std::atomic<uint64_t> inputClipped{0};
+    // Low two bits: 1=begin, 2=cancel. Generation bits prevent an old Begin
+    // acknowledgement from clearing a newer Cancel -> Begin request.
+    std::atomic<uint64_t> calibrationCommand{0};
+    uint64_t calibrationGeneration = 0; // control thread only
+    std::atomic<uint64_t> calibrationClipStart{0}, calibrationDropStart{0};
+    std::atomic<int> calibrationState{CMCalibrationIdle};
+    std::atomic<uint32_t> calibrationFrames{0};
+    std::atomic<float> calibrationNoise{-100}, calibrationGate{-80};
     std::atomic<uint64_t> captured{0}, rendered{0}, processed{0}, inputDropped{0}, outputDropped{0}, underruns{0};
     std::atomic<int32_t> callbackError{0};
     std::thread worker;
     std::unique_ptr<cm::Processor> processor;
     double inputRate = 48000, outputRate = 48000;
+
+    void publishCalibration(CMCalibration snapshot) noexcept {
+        calibrationFrames.store(snapshot.frames, std::memory_order_relaxed);
+        calibrationNoise.store(snapshot.noise_db, std::memory_order_relaxed);
+        calibrationGate.store(snapshot.suggested_gate_db, std::memory_order_relaxed);
+        calibrationState.store(snapshot.state, std::memory_order_release);
+    }
 
     static OSStatus captureCallback(void *context, AudioUnitRenderActionFlags *flags,
                                     const AudioTimeStamp *time, UInt32, UInt32 count, AudioBufferList *) noexcept {
@@ -118,16 +137,19 @@ struct CMEngine {
         buffers.mBuffers[0] = {1, count * UInt32(sizeof(float)), e.capture.data()};
         OSStatus status = AudioUnitRender(e.inputUnit, flags, time, 1, count, &buffers);
         if (status) { e.callbackError.store(status); return noErr; }
-        double energy = 0;
+        cm::InputLevels levels;
         uint64_t dropped = 0;
         for (UInt32 i = 0; i < count; ++i) {
-            float value = cm::safeSample(e.capture[i]);
-            energy += value * value;
+            float value = levels.observe(e.capture[i]);
             if (!e.inputRing.push(value)) ++dropped;
         }
         e.inputDropped.fetch_add(dropped, std::memory_order_relaxed);
         // log10/sqrt have bounded execution and allocate no storage.
-        if (count) e.inputDB.store(cm::db(float(std::sqrt(energy / count))), std::memory_order_relaxed);
+        if (count) {
+            e.inputDB.store(levels.rmsDB(), std::memory_order_relaxed);
+            e.inputPeakDB.store(levels.peakDB(), std::memory_order_relaxed);
+            e.inputClipped.fetch_add(levels.clipped, std::memory_order_relaxed);
+        }
         e.captured.fetch_add(count, std::memory_order_relaxed);
         return noErr;
     }
@@ -165,6 +187,8 @@ struct CMEngine {
         std::array<float, 480> frame{}, result{};
         size_t used = 0;
         cm::ClockRecovery clock;
+        cm::Calibration calibration;
+        uint64_t clippingBaseline = 0, droppedBaseline = 0;
         const double target = outputRate * 0.030; // 30ms jitter/clock reservoir
         while (running.load(std::memory_order_acquire)) {
             float sample;
@@ -175,7 +199,25 @@ struct CMEngine {
                     frame[used++] = value;
                     if (used != 480) return;
                     used = 0;
-                    speech.store(processor->process(frame.data(), result.data(), bypass.load(), gateOn.load(), gateDB.load()));
+                    uint64_t request = calibrationCommand.load(std::memory_order_acquire);
+                    int command = int(request & 3);
+                    if (command == 1) {
+                        calibration.begin();
+                        clippingBaseline = calibrationClipStart.load();
+                        droppedBaseline = calibrationDropStart.load();
+                    } else if (command == 2) calibration.cancel();
+                    if (command) {
+                        publishCalibration(calibration.snapshot());
+                        // Publish the requested state before acknowledging it.
+                        // A newer Cancel/Begin remains pending for the next frame.
+                        calibrationCommand.compare_exchange_strong(request, 0, std::memory_order_acq_rel);
+                    }
+                    float probability = processor->process(frame.data(), result.data(), bypass.load(), gateOn.load(),
+                                                           gateDB.load(), highPassOn.load());
+                    speech.store(probability);
+                    calibration.observe(processor->preGateDB(), probability,
+                                        inputClipped.load() > clippingBaseline, inputDropped.load() > droppedBaseline);
+                    publishCalibration(calibration.snapshot());
                     // Correct independent input/output clock drift gradually.
                     // Limit to +/-0.5%; larger disruptions use bounded drops or
                     // silence/re-prime instead of an unbounded latency backlog.
@@ -202,6 +244,9 @@ struct CMEngine {
         processor.reset();
         inputRing.reset(); outputRing.reset(); primed.store(false);
         inputDB.store(-100); outputDB.store(-100); speech.store(0);
+        inputPeakDB.store(-100);
+        calibrationCommand.store(0); calibrationGeneration = 0; calibrationState.store(CMCalibrationIdle);
+        calibrationFrames.store(0); calibrationNoise.store(-100); calibrationGate.store(-80);
     }
     ~CMEngine() { stop(); }
 };
@@ -235,6 +280,7 @@ int cm_engine_start(CMEngine *e, uint32_t input, uint32_t channel, uint32_t outp
         e->inputRate = in.sample_rate; e->outputRate = out.sample_rate;
         e->captured = 0; e->rendered = 0; e->processed = 0;
         e->inputDropped = 0; e->outputDropped = 0; e->underruns = 0; e->callbackError = 0;
+        e->inputClipped = 0;
         e->processor = std::make_unique<cm::Processor>();
         e->inputUnit = makeUnit();
         UInt32 on = 1, off = 0, maximum = maxFrames;
@@ -281,10 +327,34 @@ void cm_engine_set_controls(CMEngine *e, int mute, int bypass, int enabled, floa
     e->mute.store(mute != 0); e->bypass.store(bypass != 0); e->gateOn.store(enabled != 0);
     e->gateDB.store(std::isfinite(threshold) ? std::clamp(threshold, -80.f, -10.f) : -45.f);
 }
+void cm_engine_set_high_pass(CMEngine *e, int enabled) {
+    if (e) e->highPassOn.store(enabled != 0, std::memory_order_relaxed);
+}
+int cm_engine_begin_calibration(CMEngine *e) {
+    if (!e || !e->running.load() || e->bypass.load()) return 0;
+    int pending = int(e->calibrationCommand.load(std::memory_order_acquire) & 3);
+    if (pending == 1 || (pending != 2 && e->calibrationState.load() == CMCalibrationCollecting)) return 0;
+    e->calibrationClipStart.store(e->inputClipped.load());
+    e->calibrationDropStart.store(e->inputDropped.load());
+    e->calibrationCommand.store((++e->calibrationGeneration << 2) | 1, std::memory_order_release);
+    return 1;
+}
+void cm_engine_cancel_calibration(CMEngine *e) {
+    if (!e) return;
+    e->calibrationCommand.store((++e->calibrationGeneration << 2) | 2, std::memory_order_release);
+}
+CMCalibration cm_engine_calibration(CMEngine *e) {
+    if (!e) return {CMCalibrationIdle, 0, -100, -80};
+    int pending = int(e->calibrationCommand.load(std::memory_order_acquire) & 3);
+    if (pending == 1) return {CMCalibrationCollecting, 0, -100, -80};
+    if (pending == 2) return {CMCalibrationIdle, 0, -100, -80};
+    auto state = static_cast<CMCalibrationState>(e->calibrationState.load(std::memory_order_acquire));
+    return {state, e->calibrationFrames.load(), e->calibrationNoise.load(), e->calibrationGate.load()};
+}
 CMStats cm_engine_stats(CMEngine *e) {
     if (!e) return {};
     return {e->inputDB.load(), e->outputDB.load(), e->speech.load(), e->captured.load(), e->rendered.load(),
             e->processed.load(), e->inputDropped.load(), e->outputDropped.load(), e->underruns.load(),
-            e->outputRing.size(), e->callbackError.load()};
+            e->outputRing.size(), e->callbackError.load(), e->inputPeakDB.load(), e->inputClipped.load()};
 }
 }

@@ -1,6 +1,6 @@
 cask "clearmic" do
-  version "0.2.0"
-  sha256 "ade30c81db9dd36459377e88196540dceca8639771186ddda46621df0793ae8a"
+  version "0.3.0"
+  sha256 "9a4c117f10786fbc11f9bf7c0c111f3ab843cecdcc8c30067b88cc1243169c81"
 
   url "https://github.com/AreSayYoo/ClearMic/releases/download/v#{version}/ClearMic.zip"
   name "ClearMic"

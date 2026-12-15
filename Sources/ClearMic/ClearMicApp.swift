@@ -19,6 +19,8 @@ final class AppModel: ObservableObject {
     private var lastInputAt = Date()
     private var lastOutputAt = Date()
     private var startGeneration = 0
+    private var clippingWarningUntil = Date.distantPast
+    private var lastClippedSamples: UInt64 = 0
     @Published var devices: [AudioDevice] = []
     @Published private(set) var inputSelection = InputSelection() {
         didSet {
@@ -54,6 +56,21 @@ final class AppModel: ObservableObject {
     @Published var bypass = false { didSet { pushControls() } }
     @Published var gateEnabled = true { didSet { pushControls(); UserDefaults.standard.set(gateEnabled, forKey: "gateEnabled") } }
     @Published var threshold: Double = -45 { didSet { pushControls(); UserDefaults.standard.set(threshold, forKey: "threshold") } }
+    @Published var highPassEnabled = false {
+        didSet {
+            pushControls()
+            UserDefaults.standard.set(highPassEnabled, forKey: "highPassEnabled")
+            if oldValue != highPassEnabled && running {
+                cancelCalibration()
+                calibrationNote = "Filter changed. Calibrate again for the new setting."
+            }
+        }
+    }
+    @Published var inputPeakDB: Float = -100
+    @Published var showClippingWarning = false
+    @Published var inputClippedSamples: UInt64 = 0
+    @Published var calibration = CMCalibration()
+    @Published var calibrationNote: String?
     @Published var inputDB: Float = -100
     @Published var outputDB: Float = -100
     @Published var dropped: UInt64 = 0
@@ -64,6 +81,21 @@ final class AppModel: ObservableObject {
     var selectedInput: AudioDevice? { inputSelection.device(in: inputs) }
     var selectedOutput: AudioDevice? { outputs.first { $0.uid == outputUID } }
     var canStart: Bool { engine != nil && selectedInput != nil && selectedOutput != nil && !starting && !needsSystemRestore }
+    var isCalibrating: Bool { calibration.state == CMCalibrationCollecting }
+    var calibrationStatus: String {
+        if let calibrationNote { return calibrationNote }
+        switch calibration.state {
+        case CMCalibrationCollecting: return "Stay quiet for five seconds. Output will remain muted afterward."
+        case CMCalibrationReady:
+            return "Filtered room noise: about \(Int(calibration.noise_db)) dBFS. Review the suggested threshold, then test soft speech."
+        case CMCalibrationSpeech: return "Speech was detected. Stay quiet and try calibration again."
+        case CMCalibrationClipping: return "Input reached full scale. Lower your interface gain and try again."
+        case CMCalibrationUnstable: return "Room noise changed too much. Keep the room quiet and try again."
+        case CMCalibrationTooLoud: return "Room noise is too loud for a useful gate suggestion. Reduce the noise or gain and retry."
+        case CMCalibrationInterrupted: return "Audio was interrupted. Check the device and retry calibration."
+        default: return "Mute and measure five seconds of room noise to suggest a gate threshold. No recording is saved."
+        }
+    }
 
     init() {
         engine = cm_engine_create()
@@ -72,6 +104,7 @@ final class AppModel: ObservableObject {
                                         channel: UserDefaults.standard.integer(forKey: "inputChannel"))
         outputUID = UserDefaults.standard.string(forKey: "outputUID") ?? ""
         useSystemMicrophone = UserDefaults.standard.bool(forKey: "useSystemMicrophone")
+        highPassEnabled = UserDefaults.standard.bool(forKey: "highPassEnabled")
         if UserDefaults.standard.object(forKey: "threshold") != nil {
             threshold = min(-10, max(-80, UserDefaults.standard.double(forKey: "threshold")))
         }
@@ -120,6 +153,28 @@ final class AppModel: ObservableObject {
     }
     func pushControls() {
         cm_engine_set_controls(engine, muted ? 1 : 0, bypass ? 1 : 0, gateEnabled ? 1 : 0, Float(threshold))
+        cm_engine_set_high_pass(engine, highPassEnabled ? 1 : 0)
+    }
+    func beginCalibration() {
+        guard running, !bypass, !isCalibrating else { return }
+        muted = true
+        calibrationNote = nil
+        guard cm_engine_begin_calibration(engine) != 0 else {
+            calibrationNote = "Start processing and turn off Bypass before calibrating. Output is muted."
+            return
+        }
+        calibration = cm_engine_calibration(engine)
+    }
+    func cancelCalibration() {
+        cm_engine_cancel_calibration(engine)
+        calibration = CMCalibration()
+        calibrationNote = "Calibration cancelled. Output stays muted; unmute when ready."
+    }
+    func applyCalibration() {
+        guard running, !bypass, calibration.state == CMCalibrationReady else { return }
+        threshold = Double(calibration.suggested_gate_db)
+        gateEnabled = true
+        calibrationNote = "Suggested gate applied. Unmute when ready and check soft speech."
     }
     func start() {
         guard canStart, !running else { return }
@@ -153,6 +208,11 @@ final class AppModel: ObservableObject {
             self.lastInputFrames = 0; self.lastOutputFrames = 0
             self.lastInputAt = Date(); self.lastOutputAt = Date()
             self.running = true
+            self.lastClippedSamples = 0
+            self.inputClippedSamples = 0
+            self.clippingWarningUntil = .distantPast
+            self.showClippingWarning = false
+            self.calibrationNote = nil
             self.message = "Processing locally → \(output.name)"
             self.applySystemMicrophonePreference()
         }
@@ -167,6 +227,8 @@ final class AppModel: ObservableObject {
         running = false
         activeInput = nil; activeOutput = nil
         inputDB = -100; outputDB = -100; queuedMS = 0
+        inputPeakDB = -100; showClippingWarning = false
+        calibration = CMCalibration(); calibrationNote = nil
         message = "Stopped."
         if let reason { errorMessage = reason }
         if let restoreError {
@@ -209,6 +271,14 @@ final class AppModel: ObservableObject {
         guard running else { return }
         let stats = cm_engine_stats(engine)
         inputDB = stats.input_db; outputDB = stats.output_db
+        inputPeakDB = stats.input_peak_db
+        inputClippedSamples = stats.input_clipped_samples
+        if inputPeakDB >= -1 || inputClippedSamples > lastClippedSamples {
+            clippingWarningUntil = Date().addingTimeInterval(3)
+        }
+        lastClippedSamples = inputClippedSamples
+        showClippingWarning = Date() < clippingWarningUntil
+        calibration = cm_engine_calibration(engine)
         dropped = stats.input_dropped + stats.output_dropped
         underruns = stats.output_underruns
         queuedMS = Double(stats.output_queued) / (activeOutput?.rate ?? 48000) * 1000
@@ -338,8 +408,22 @@ struct ClearMicView: View {
             }
             Divider()
             LevelMeter(title: "Microphone input", level: model.inputDB)
+            HStack {
+                Text(model.inputPeakDB < -99 ? "Input peak: −∞ dBFS" : String(format: "Input peak: %.1f dBFS", model.inputPeakDB))
+                Spacer()
+                if model.inputClippedSamples > 0 {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        .help("The input reached full scale during this session. Lower the interface gain if speech distorts.")
+                }
+            }.font(.caption).foregroundStyle(.secondary)
+            if model.showClippingWarning {
+                Label("Input near clipping — lower your interface gain.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             LevelMeter(title: "BlackHole output", level: model.outputDB)
             VStack(alignment: .leading, spacing: 8) {
+                Toggle("Low rumble filter · 80 Hz high-pass", isOn: $model.highPassEnabled)
+                    .disabled(model.isCalibrating)
                 Toggle("Noise gate · reduce quiet breathing", isOn: $model.gateEnabled)
                 HStack {
                     Text("Threshold").foregroundStyle(.secondary)
@@ -347,9 +431,25 @@ struct ClearMicView: View {
                         .accessibilityLabel("Noise gate threshold")
                     Text("\(Int(model.threshold)) dB").monospacedDigit().frame(width: 55, alignment: .trailing)
                 }.disabled(!model.gateEnabled || model.bypass)
-                Toggle("Bypass suppression and gate", isOn: $model.bypass)
-                Text(model.bypass ? "Bypass sends the original microphone signal. Mute still applies." : "RNNoise runs offline. Raise the gate gently to preserve soft speech.")
+                Toggle("Bypass all filters", isOn: $model.bypass).disabled(model.isCalibrating)
+                Text(model.bypass ? "Bypass sends the original microphone signal. Mute still applies." : "RNNoise runs offline. The optional high-pass filter reduces low rumble; raise the gate gently to preserve soft speech.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Button(model.isCalibrating ? "Cancel calibration" : "Calibrate room noise") {
+                        if model.isCalibrating { model.cancelCalibration() } else { model.beginCalibration() }
+                    }.disabled(!model.running || model.bypass)
+                    if model.isCalibrating {
+                        ProgressView(value: Double(model.calibration.frames), total: 500).frame(width: 80)
+                    }
+                }
+                Text(model.calibrationStatus).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.calibration.state == CMCalibrationReady {
+                    Button("Apply suggested \(Int(model.calibration.suggested_gate_db)) dB gate") { model.applyCalibration() }
+                        .disabled(!model.running || model.bypass)
+                }
             }
             HStack {
                 Button(model.starting ? "Cancel" : (model.running ? "Stop" : "Start")) {
@@ -358,7 +458,7 @@ struct ClearMicView: View {
                     .disabled(!model.running && !model.starting && !model.canStart)
                 Toggle(isOn: $model.muted) {
                     Label(model.muted ? "Muted" : "Mute", systemImage: model.muted ? "mic.slash.fill" : "mic.fill")
-                }.toggleStyle(.button).tint(.red)
+                }.toggleStyle(.button).tint(.red).disabled(model.isCalibrating)
                 Spacer()
                 Button("Quit") { model.quit() }
             }

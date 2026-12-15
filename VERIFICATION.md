@@ -1,4 +1,4 @@
-# ClearMic 0.2 verification — December 13, 2026
+# ClearMic 0.3 verification — December 14, 2026
 
 ## Verified in this development session
 
@@ -9,8 +9,9 @@
 - BlackHole2ch.driver, JumpAudio.driver and JumpAudioMic.driver installed under
   `/Library/Audio/Plug-Ins/HAL`. Installation was checked read-only.
 - Swift/SwiftUI app compiled for arm64 with macOS 13 deployment target.
-- C/C++ core, probe and Swift app compiled; three test suites passed (core,
-  actual callback/worker integration, and Swift device routing). The DSP passed 10-minute
+- C/C++ core, probe and Swift app compiled; four test suites passed (core,
+  actual callback/worker integration, microphone tuning and Swift device routing).
+  The DSP passed 10-minute
   simulated clock-drift cases at ±500 and ±1000 ppm across several rates.
 - Concurrent SPSC FIFO ordering/overflow/wrap, sinc rate/phase/amplitude and
   downsampling alias suppression, gate hold/release, RNNoise silence/noise and
@@ -42,6 +43,16 @@
   There are no default-output/system-output writes. Real device changes are not
   exercised by tests; they use the mock backend. No system defaults were changed
   on the actual Mac during development.
+- New tuning checks verify pre-clamp RMS/peak/full-scale measurement, invalid
+  samples, the high-pass response at 20/80/1000 Hz, DC rejection, smooth toggling,
+  dry Bypass and the pre-gate analysis point. Calibration tests cover the five
+  second window, settling interval, 6dB margin, threshold bounds, speech/clipping/
+  loud/unstable/invalid/interrupted rejection, cancellation and restart.
+- An actual processing worker consumes five seconds of synthetic silence and
+  publishes the calibration suggestion. Integration checks verify that Begin
+  and Cancel are visible before another audio frame, duplicate Begin is rejected,
+  a new Begin can supersede Cancel, the gate does not change automatically,
+  completion preserves mute, and Stop clears the calibration.
 
 ## Unverified or blocked here
 
@@ -51,12 +62,16 @@
   device in its normal interactive login session.
 - Earlier desktop inspection/launch attempts timed out, including an attempt
   using a separately extracted, signature-verified 0.1 app. Desktop access has
-  not been established for 0.2; its visible UI and a successful interactive
+  not been established for 0.3; its visible UI and a successful interactive
   launch remain unverified. We do not claim a GUI smoke-test pass or that
   ClearMic is currently running.
 - Microphone allow/deny prompts, actual AUHAL initialization/start on the user’s
   devices, input channel selection, audible output, CPU under everyday load,
   prolonged physical clock stability and physical latency remain unverified.
+- The new 80 Hz filter needs an NT1 listening comparison. Clipping warnings and
+  room-noise suggestions have only been verified with synthetic signals and
+  deterministic measurements; actual gain levels, room noises, voices and
+  microphone placement still need local acceptance testing.
 - The earlier 0.1 memory/undefined-behavior sanitizer builds compiled, but both
   instrumented C/C++ suites timed out here (with `/bin/ps: Operation not
   permitted` diagnostics). A separate instrumented run also stalled and was
@@ -73,7 +88,9 @@ The README includes the physical microphone and Jump Desktop acceptance tests.
 
 ## Homebrew distribution
 
-- Published GitHub release `v0.2.0` with the signed `ClearMic.zip` asset.
+- Previous release `v0.2.0` was published and its public download verified.
+  Version 0.3.0 is prepared using the same cask/versioned-archive process; its
+  publication and public download will be verified before delivery.
 - Homebrew 7.0.21’s own cask loader parsed `Casks/clearmic.rb` and resolved its
   version, URL, SHA-256 and application artifact. Ruby syntax and the maintainer
   script’s archive/version/architecture/checksum checks passed.

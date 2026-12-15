@@ -96,10 +96,42 @@ static void workerTests(double inputRate, double outputRate) {
     expect(!engine.worker.joinable() && !engine.running, "stop joins active worker");
     expect(engine.inputRing.size() == 0 && engine.outputRing.size() == 0, "stop clears both queues");
 }
+static void calibrationWorkerTest() {
+    CMEngine engine;
+    engine.processor = std::make_unique<cm::Processor>();
+    engine.running = true;
+    engine.mute = true;
+    cm_engine_set_high_pass(&engine, 1);
+    expect(cm_engine_begin_calibration(&engine) == 1, "active engine accepts calibration");
+    expect(cm_engine_begin_calibration(&engine) == 0, "duplicate Begin cannot reset a collecting calibration");
+    expect(cm_engine_calibration(&engine).state == CMCalibrationCollecting, "pending Begin is visible before worker consumes input");
+    cm_engine_cancel_calibration(&engine);
+    expect(cm_engine_calibration(&engine).state == CMCalibrationIdle, "Cancel is visible immediately even with no new audio");
+    expect(cm_engine_begin_calibration(&engine) == 1, "Begin after pending Cancel starts a fresh calibration");
+    engine.worker = std::thread([&] { engine.process(); });
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    int sent = 0;
+    while (std::chrono::steady_clock::now() < deadline && cm_engine_calibration(&engine).state == CMCalibrationCollecting) {
+        if (engine.inputRing.size() < 4096 && sent < 260000) {
+            for (int i = 0; i < 1024; ++i) { engine.inputRing.push(0); ++sent; }
+        }
+        float discarded;
+        while (engine.outputRing.pop(discarded)) {}
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    auto result = cm_engine_calibration(&engine);
+    expect(result.state == CMCalibrationReady && result.frames == 500, "actual worker completes five seconds of synthetic quiet input");
+    expect(result.suggested_gate_db == -80, "worker publishes a bounded quiet-room suggestion");
+    expect(engine.gateDB == -45, "collecting a suggestion never changes the gate without Apply");
+    expect(engine.mute, "calibration completion never automatically unmutes output");
+    engine.stop();
+    expect(cm_engine_calibration(&engine).state == CMCalibrationIdle, "Stop resets worker calibration and published state");
+}
 int main() {
     renderTests();
     workerTests(48000, 48000);
     workerTests(44100, 48000);
     workerTests(96000, 44100);
+    calibrationWorkerTest();
     std::printf("PASS: %d callback/worker integration checks (synthetic, no hardware).\n", checks);
 }

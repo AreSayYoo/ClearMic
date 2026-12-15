@@ -1,4 +1,4 @@
-# ClearMic 0.2
+# ClearMic 0.3
 
 A native Swift/SwiftUI macOS menu bar app for local microphone noise suppression.
 The app routes a chosen hardware input channel through RNNoise and an adjustable
@@ -94,16 +94,54 @@ inside the ZIP does not carry that metadata.
    off the gate leaves RNNoise enabled. The gate cannot reliably distinguish
    breathing from speech at the same level.
 6. **Mute** zeros the signal at the output callback and drains buffered audio.
-   **Bypass** crossfades to the delayed original signal and bypasses both RNNoise
-   and the gate; mute still applies. **Stop** releases both audio units and clears
-   the queues. Starting is always manual, including after reconnect or sleep.
+   **Bypass all filters** crossfades to the delayed original signal and bypasses
+   the high-pass filter, RNNoise and gate; mute still applies. **Stop** releases
+   both audio units and clears the queues. Starting is always manual, including
+   after reconnect or sleep.
 
-ClearMic remembers the selected input UID and channel, gate threshold and
-gate-enabled setting. It does not remember Start or Bypass. Input selection is
-explicit: connecting APM/AirPods or another device cannot replace your chosen
+ClearMic remembers the selected input UID and channel, gate threshold,
+gate-enabled setting and high-pass preference. It does not remember Start or
+Bypass. Input selection is explicit: connecting APM/AirPods or another device cannot replace your chosen
 mic. A disconnected input stays selected and is shown as unavailable; Start is
 disabled until it returns or you choose another device. A reconnect with a new
 Core Audio device ID is matched by its stable UID.
+
+## Tune the NT1 signal
+
+**Low rumble filter · 80 Hz high-pass** is optional and off initially. It reduces
+low-frequency rumble and vibration before RNNoise. The second-order Butterworth
+filter has an 80 Hz cutoff and fades in/out over about 5 ms. Toggle it while
+speaking to compare your voice with and without the low-frequency reduction.
+Bypass skips this filter along with RNNoise and the gate. Changing the filter
+discards any earlier room-calibration suggestion so it cannot be applied to a
+different processing setup.
+
+**Input peak/clipping warnings** inspect the captured signal before any filter
+or software clamp. Peaks at or above −1 dBFS, or newly detected samples at
+approximately full scale, hold a warning for three seconds. The orange indicator
+remembers full-scale hits since the most recent Start. Lower the audio interface’s
+physical gain when the signal is too hot. This measures digital headroom; it
+does not prove or repair analog distortion that occurred before capture.
+
+**Calibrate room noise** suggests a gate threshold:
+
+1. Select your input/channel, press Start, turn off Bypass, and choose the
+   high-pass setting you intend to use.
+2. Click **Calibrate room noise**, then stay quiet for five seconds. Calibration
+   mutes the output and leaves it muted afterward. It collects only a bounded
+   histogram of sound levels; no audio recording is saved.
+3. ClearMic measures the filtered/denoised signal **before** the gate. It skips
+   the first half-second while RNNoise settles, then suggests a threshold 6 dB
+   above the 90th-percentile noise level, within the gate’s supported range.
+4. Review the result and click **Apply suggested … dB gate** to enable/set the
+   gate. Measuring alone never changes its threshold. Unmute manually and check
+   quiet speech and word endings; adjust the suggestion if needed.
+
+Obvious speech activity, full-scale input, large noise changes, a very loud room,
+or dropped/invalid input reject the measurement and show guidance to retry.
+Cancel and Stop discard the calibration. The mute control, Bypass and high-pass
+setting are held during collection; Stop and Cancel remain available. Recalibrate
+after changing your interface gain, microphone position, room or filter setting.
 
 ## Keep the Mac’s microphone on ClearMic
 
@@ -143,7 +181,9 @@ Chosen interface + channel (device-native sample rate)
   → AUHAL capture callback
   → bounded SPSC input ring
   → processing worker: windowed-sinc conversion to 48 kHz mono
+  → optional 80 Hz high-pass filter
   → RNNoise: exactly 480 float samples per 10 ms frame
+  → pre-gate level statistics for explicit room-noise calibration
   → noise gate: RMS threshold, 5 dB hysteresis, 150 ms hold,
                 5 ms attack, 100 ms release
   → windowed-sinc conversion to BlackHole’s existing sample rate
@@ -153,9 +193,10 @@ Chosen interface + channel (device-native sample rate)
 ```
 
 Devices retain their existing rates and buffer sizes. Rates from 8–192 kHz are
-accepted; both devices at 48 kHz are recommended. ClearMic does not write device
-sample rates, gain, buffer size, or system defaults. If you choose to change a
-rate manually in Audio MIDI Setup, stop ClearMic first and refresh afterward.
+accepted; both devices at 48 kHz are recommended. The audio engine does not write
+device sample rates, gain or buffer size. The separate system-microphone control
+changes only the default input, and only after opt-in. If you choose to change
+a rate manually in Audio MIDI Setup, stop ClearMic first and refresh afterward.
 
 The C++ callback boundary has no Swift, ARC, heap allocation, mutex, logging,
 file/network I/O or model inference. Its buffers are allocated before Start;
@@ -206,6 +247,11 @@ fake backend to test explicit input selection, APM connection, missing/reconnect
 devices, opt-in enforcement, no writes while opted out, restoration, asynchronous
 property updates, external choices, unavailable devices and bounded failures.
 These tests never modify the Mac’s real default input.
+The microphone-tuning suite tests input peaks and full-scale detection before
+clamping, filter frequency response/DC rejection, smooth toggling, dry Bypass,
+calibration statistics and rejection cases. Worker integration tests verify
+calibration completion, immediate command visibility, cancellation/restart,
+explicit gate application and preservation of mute.
 
 Optional memory/undefined-behavior checks on a normal local developer session:
 
@@ -245,6 +291,12 @@ With headphones and a local recorder that can choose BlackHole 2ch:
    confirm BlackHole is requested again within the next poll. Stop or turn off
    the option and verify restoration of the prior input. Test a missing prior
    device and the retry action. Default output/system-output must stay unchanged.
+7. Compare the 80 Hz filter with your normal voice, low rumble and desk vibration.
+   Carefully check normal loud speech for peak warnings at your current gain;
+   reduce gain rather than intentionally overloading the mic/interface. Calibrate
+   a quiet room, apply the suggestion, unmute and check soft speech. Repeat with
+   deliberate speech during calibration to check rejection guidance. Confirm
+   Stop/Cancel never cause an unexpected unmute.
 
 ## Jump Desktop acceptance test — still required
 

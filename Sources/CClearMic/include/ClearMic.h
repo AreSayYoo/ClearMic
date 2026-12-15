@@ -27,7 +27,25 @@ typedef struct {
     uint64_t output_underruns;
     uint32_t output_queued;
     int32_t callback_error;
+    float input_peak_db;
+    uint64_t input_clipped_samples;
 } CMStats;
+typedef enum {
+    CMCalibrationIdle = 0,
+    CMCalibrationCollecting = 1,
+    CMCalibrationReady = 2,
+    CMCalibrationSpeech = 3,
+    CMCalibrationClipping = 4,
+    CMCalibrationUnstable = 5,
+    CMCalibrationTooLoud = 6,
+    CMCalibrationInterrupted = 7
+} CMCalibrationState;
+typedef struct {
+    CMCalibrationState state;
+    uint32_t frames;
+    float noise_db;
+    float suggested_gate_db;
+} CMCalibration;
 // Main/control thread only, except cm_engine_set_controls and cm_engine_stats.
 int cm_devices(CMDevice *devices, int capacity);
 int cm_device_unchanged(uint32_t id, double sample_rate);
@@ -38,6 +56,12 @@ int cm_engine_start(CMEngine *engine, uint32_t input, uint32_t channel, uint32_t
                     char *error, size_t error_capacity);
 void cm_engine_stop(CMEngine *engine);
 void cm_engine_set_controls(CMEngine *engine, int mute, int bypass, int gate_enabled, float gate_db);
+void cm_engine_set_high_pass(CMEngine *engine, int enabled);
+// Five seconds of existing live processing; only level statistics are collected.
+// Callers mute the output and require an explicit Apply before changing the gate.
+int cm_engine_begin_calibration(CMEngine *engine);
+void cm_engine_cancel_calibration(CMEngine *engine);
+CMCalibration cm_engine_calibration(CMEngine *engine);
 CMStats cm_engine_stats(CMEngine *engine);
 #ifdef __cplusplus
 }

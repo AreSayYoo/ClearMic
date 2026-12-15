@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Minimum macOS")
-project(ClearMicCore VERSION 0.2.0 LANGUAGES C CXX)
+project(ClearMicCore VERSION 0.3.0 LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 17)
 option(CLEARMIC_SANITIZE "Enable address and undefined behavior sanitizers" OFF)
@@ -29,6 +29,11 @@ target_include_directories(clearmic-callback-tests PRIVATE Sources/CClearMic/inc
 target_link_libraries(clearmic-callback-tests PRIVATE rnnoise "-framework CoreAudio" "-framework AudioToolbox" "-framework CoreFoundation")
 add_test(NAME callbacks COMMAND clearmic-callback-tests)
 set_tests_properties(core callbacks PROPERTIES TIMEOUT 30)
+add_executable(clearmic-tuning-tests Tests/MicrophoneTuningTests.cpp)
+target_include_directories(clearmic-tuning-tests PRIVATE Sources/CClearMic)
+target_link_libraries(clearmic-tuning-tests PRIVATE clearmic)
+add_test(NAME microphone-tuning COMMAND clearmic-tuning-tests)
+set_tests_properties(microphone-tuning PROPERTIES TIMEOUT 10)
 
 # Compile the production Swift selection/routing service with a fake backend.
 # This test never calls the real default-device writer or requires a desktop.

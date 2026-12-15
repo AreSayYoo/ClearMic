@@ -16,6 +16,51 @@ static_assert(std::atomic<bool>::is_always_lock_free);
 inline float db(float value) { return std::max(-100.f, 20.f * std::log10(std::max(value, 0.00001f))); }
 inline float safeSample(float x) { return std::isfinite(x) ? std::clamp(x, -1.f, 1.f) : 0.f; }
 
+struct InputLevels {
+    double energy = 0;
+    float peak = 0;
+    uint32_t samples = 0;
+    uint64_t clipped = 0;
+    float observe(float raw) noexcept {
+        float finite = std::isfinite(raw) ? raw : 0.f;
+        float magnitude = std::abs(finite);
+        peak = std::max(peak, magnitude);
+        if (magnitude >= 0.999f) ++clipped;
+        float value = safeSample(finite);
+        energy += value * value;
+        ++samples;
+        return value;
+    }
+    float rmsDB() const noexcept { return samples ? db(float(std::sqrt(energy / samples))) : -100.f; }
+    float peakDB() const noexcept { return db(peak); }
+};
+
+// 80 Hz, second-order Butterworth at the processor's fixed 48 kHz rate.
+// Keep the filter warm while disabled and crossfade over ~5 ms when toggled.
+class HighPass {
+    double b0, b1, b2, a1, a2, z1 = 0, z2 = 0;
+    float mix = 0;
+public:
+    HighPass() {
+        double w = 2 * M_PI * 80 / 48000;
+        double c = std::cos(w), alpha = std::sin(w) / std::sqrt(2.0);
+        double denominator = 1 + alpha;
+        b0 = b2 = (1 + c) / (2 * denominator);
+        b1 = -(1 + c) / denominator;
+        a1 = -2 * c / denominator;
+        a2 = (1 - alpha) / denominator;
+    }
+    float process(float input, bool enabled) noexcept {
+        double y = b0 * input + z1;
+        z1 = b1 * input - a1 * y + z2;
+        z2 = b2 * input - a2 * y;
+        if (std::abs(z1) < 1e-25) z1 = 0;
+        if (std::abs(z2) < 1e-25) z2 = 0;
+        mix += ((enabled ? 1.f : 0.f) - mix) * 0.004158f;
+        return float(input * (1 - mix) + y * mix);
+    }
+};
+
 // Single producer/single consumer. Each side owns only its own cursor. A full
 // ring drops NEW samples; neither producer ever modifies the consumer's cursor.
 template<size_t N> class Ring {
@@ -115,8 +160,10 @@ public:
 class Processor {
     DenoiseState *state;
     Gate gate;
+    HighPass highPass;
     std::array<float, 480> scaled{}, cleaned{}, dryDelay{};
     float bypassMix = 0;
+    float detectionDB = -100;
 public:
     Processor() : state(rnnoise_create()) {
         if (!state) throw std::runtime_error("Cannot allocate RNNoise state");
@@ -126,10 +173,17 @@ public:
     }
     ~Processor() { rnnoise_destroy(state); }
     Processor(const Processor &) = delete;
-    float process(const float *input, float *output, bool bypass, bool gateOn, float threshold) {
-        for (int i = 0; i < 480; ++i) scaled[i] = safeSample(input[i]) * 32768.f;
+    float preGateDB() const noexcept { return detectionDB; }
+    float process(const float *input, float *output, bool bypass, bool gateOn, float threshold, bool highPassOn = false) {
+        for (int i = 0; i < 480; ++i)
+            scaled[i] = highPass.process(safeSample(input[i]), highPassOn) * 32768.f;
         float speech = rnnoise_process_frame(state, cleaned.data(), scaled.data());
-        for (int i = 0; i < 480; ++i) output[i] = cleaned[i] / 32768.f;
+        double energy = 0;
+        for (int i = 0; i < 480; ++i) {
+            output[i] = cleaned[i] / 32768.f;
+            energy += output[i] * output[i];
+        }
+        detectionDB = db(float(std::sqrt(energy / 480)));
         gate.process(output, gateOn, threshold);
         // RNNoise uses an overlapping 20ms window, with one frame of latency.
         // Delay the dry path by one frame and crossfade to avoid bypass clicks.
