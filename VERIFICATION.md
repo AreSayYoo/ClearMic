@@ -57,11 +57,13 @@
 - Voice-tool checks verify bounded boost for soft detected speech, attenuation
   of loud speech, no requested boost for quiet non-speech, disabled behavior,
   invalid input recovery, the peak ceiling and original-signal Bypass.
+- All 39 voice-tool and 57 Swift device/routing/shortcut checks passed.
 - Comparison storage tests verify aligned original/filtered data, explicit
   recording, a fixed ten-second capacity, no incomplete/partial clip exposure,
   discard/reset and dropout rejection. An actual worker records synthetic input
   while muted, completes the comparison and clears it on Stop. API guards reject
-  overlap with calibration and missing/virtual playback routing.
+  overlap with calibration and missing playback devices; the source restricts
+  playback to hardware outputs and excludes virtual routes.
 - Prepared playback is tested at 44.1/48/96 kHz for duration, its own volume,
   fades, bounded samples and zero-fill after completion. The actual preview
   callback is exercised with stereo buffers and no hardware audio unit.
@@ -108,8 +110,11 @@ The README includes the physical microphone and Jump Desktop acceptance tests.
 
 ## Homebrew distribution
 
-- Earlier releases through `v0.3.0` were published with verified public downloads.
-  The 0.4.0 archive/cask will be checked and published before delivery.
+- Published `v0.4.0` and updated the cask to its signed archive, SHA-256
+  `0baa4d328b78838cd7f606ac9d0f82c822bfccdbd67f60e0a70c086ba5ee4398`.
+  Its unauthenticated public download matches the cask and GitHub asset digest;
+  version/bundle identity, updated sound-check privacy description and strict
+  code signature verification passed.
 - The cask structure was previously parsed with Homebrew 7.0.21’s own loader.
   Version/checksum updates use Ruby syntax and the maintainer script’s
   archive/version/architecture/checksum checks.
