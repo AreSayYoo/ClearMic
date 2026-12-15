@@ -1,4 +1,4 @@
-# ClearMic 0.3 verification — December 14, 2026
+# ClearMic 0.4 verification
 
 ## Verified in this development session
 
@@ -9,8 +9,9 @@
 - BlackHole2ch.driver, JumpAudio.driver and JumpAudioMic.driver installed under
   `/Library/Audio/Plug-Ins/HAL`. Installation was checked read-only.
 - Swift/SwiftUI app compiled for arm64 with macOS 13 deployment target.
-- C/C++ core, probe and Swift app compiled; four test suites passed (core,
-  actual callback/worker integration, microphone tuning and Swift device routing).
+- C/C++ core, probe and Swift app compiled; five test suites passed (core,
+  callback/worker integration, microphone tuning, voice tools and Swift device/
+  routing/shortcut checks).
   The DSP passed 10-minute
   simulated clock-drift cases at ±500 and ±1000 ppm across several rates.
 - Concurrent SPSC FIFO ordering/overflow/wrap, sinc rate/phase/amplitude and
@@ -29,7 +30,7 @@
 - Packaged `ClearMic.zip` extracted into a separate temporary directory and
   passed `codesign --verify --strict`. Identifier `com.local.clearmic`, local
   ad-hoc signature, sealed resources and bound microphone usage description.
-- All 46 Swift device-routing checks passed. Selection tests cover APM arrival, transient
+- Swift device/routing/shortcut checks passed. Selection tests cover APM arrival, transient
   empty lists, disconnect, saved state on relaunch, reconnect with a new numeric
   ID, name changes and input channel preservation.
 - Swift system-routing tests inject mock devices: no writes on creation, reads
@@ -53,6 +54,21 @@
   and Cancel are visible before another audio frame, duplicate Begin is rejected,
   a new Begin can supersede Cancel, the gate does not change automatically,
   completion preserves mute, and Stop clears the calibration.
+- Voice-tool checks verify bounded boost for soft detected speech, attenuation
+  of loud speech, no requested boost for quiet non-speech, disabled behavior,
+  invalid input recovery, the peak ceiling and original-signal Bypass.
+- Comparison storage tests verify aligned original/filtered data, explicit
+  recording, a fixed ten-second capacity, no incomplete/partial clip exposure,
+  discard/reset and dropout rejection. An actual worker records synthetic input
+  while muted, completes the comparison and clears it on Stop. API guards reject
+  overlap with calibration and missing/virtual playback routing.
+- Prepared playback is tested at 44.1/48/96 kHz for duration, its own volume,
+  fades, bounded samples and zero-fill after completion. The actual preview
+  callback is exercised with stereo buffers and no hardware audio unit.
+- Shortcut tests use a fake backend: no registration before opt-in, single
+  registration, action delivery, cleanup, conflict failure and stale callbacks
+  after disable/re-enable. A press/release latch rejects held-key repetition.
+  Real Carbon hotkey delivery/registration is not exercised during development.
 
 ## Unverified or blocked here
 
@@ -62,7 +78,7 @@
   device in its normal interactive login session.
 - Earlier desktop inspection/launch attempts timed out, including an attempt
   using a separately extracted, signature-verified 0.1 app. Desktop access has
-  not been established for 0.3; its visible UI and a successful interactive
+  not been established for 0.4; its visible UI and a successful interactive
   launch remain unverified. We do not claim a GUI smoke-test pass or that
   ClearMic is currently running.
 - Microphone allow/deny prompts, actual AUHAL initialization/start on the user’s
@@ -72,6 +88,10 @@
   room-noise suggestions have only been verified with synthetic signals and
   deterministic measurements; actual gain levels, room noises, voices and
   microphone placement still need local acceptance testing.
+- Actual headphone/speaker playback on selected hardware, Bluetooth/device-loss
+  behavior, voice-leveling quality, comparison listening and global mute delivery
+  in other applications remain unverified. Tests do not open a physical mic,
+  start a physical playback unit, change system volume or register global keys.
 - The earlier 0.1 memory/undefined-behavior sanitizer builds compiled, but both
   instrumented C/C++ suites timed out here (with `/bin/ps: Operation not
   permitted` diagnostics). A separate instrumented run also stalled and was
@@ -88,11 +108,10 @@ The README includes the physical microphone and Jump Desktop acceptance tests.
 
 ## Homebrew distribution
 
-- Published release `v0.3.0` with its signed `ClearMic.zip`. The cask now points
-  to this release, with SHA-256
-  `9a4c117f10786fbc11f9bf7c0c111f3ab843cecdcc8c30067b88cc1243169c81`.
+- Earlier releases through `v0.3.0` were published with verified public downloads.
+  The 0.4.0 archive/cask will be checked and published before delivery.
 - The cask structure was previously parsed with Homebrew 7.0.21’s own loader.
-  Its 0.3 version/checksum update passed Ruby syntax and the maintainer script’s
+  Version/checksum updates use Ruby syntax and the maintainer script’s
   archive/version/architecture/checksum checks.
 - Downloaded the public release URL without authentication and verified its
   SHA-256 against the cask, bundle identifier/version and strict code signature.

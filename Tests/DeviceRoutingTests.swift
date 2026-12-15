@@ -205,12 +205,53 @@ private func asynchronousRoutingTests() throws {
            "external choice during pending restoration supersedes the older restore request")
 }
 
+private final class FakeMuteShortcut: MuteShortcutBackend {
+    var action: (() -> Void)?
+    var registrations = 0
+    var unregistrations = 0
+    var fail = false
+    func register(action: @escaping () -> Void) throws {
+        registrations += 1
+        self.action = action
+        if fail { throw MicrophoneRoutingError(message: "Shortcut unavailable") }
+    }
+    func unregister() { unregistrations += 1; action = nil }
+}
+
+private func shortcutTests() throws {
+    var latch = ShortcutPressLatch()
+    expect(latch.receive(pressed: true), "first shortcut press fires")
+    expect(!latch.receive(pressed: true), "held key autorepeat cannot toggle mute repeatedly")
+    expect(!latch.receive(pressed: false) && latch.receive(pressed: true), "release permits the next deliberate press")
+    let backend = FakeMuteShortcut()
+    let shortcut = GlobalMuteShortcut(backend: backend)
+    var presses = 0
+    expect(!shortcut.isEnabled && backend.registrations == 0, "shortcut is not registered until opted in")
+    try shortcut.enable { presses += 1 }
+    backend.action?()
+    expect(shortcut.isEnabled && presses == 1, "enabled shortcut delivers a mute action")
+    let late = backend.action
+    try shortcut.enable { presses += 100 }
+    expect(backend.registrations == 1, "repeated enable does not install duplicate hotkeys")
+    shortcut.disable(); late?()
+    expect(!shortcut.isEnabled && presses == 1 && backend.action == nil, "disable unregisters and ignores queued actions")
+    try shortcut.enable { presses += 1 }
+    late?()
+    expect(presses == 1, "stale shortcut callback cannot fire after re-enable")
+    backend.action?()
+    expect(presses == 2, "newly enabled shortcut action works")
+    shortcut.disable(); backend.fail = true
+    expectFailure("shortcut conflicts are reported") { try shortcut.enable { presses += 1 } }
+    expect(!shortcut.isEnabled && backend.action == nil, "failed registration cleans up without claiming to be enabled")
+}
+
 @main
 struct DeviceRoutingTests {
     static func main() throws {
         inputSelectionTests()
         try routingTests()
         try asynchronousRoutingTests()
-        print("PASS: \(checks) device selection/system routing checks (mock devices; no system defaults changed).")
+        try shortcutTests()
+        print("PASS: \(checks) device/routing/shortcut checks (mock backends; no real defaults or hotkeys changed).")
     }
 }

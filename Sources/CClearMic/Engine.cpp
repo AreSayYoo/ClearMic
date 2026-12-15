@@ -1,6 +1,8 @@
 #include "ClearMic.h"
 #include "DSP.hpp"
 #include "Calibration.hpp"
+#include "SoundCheck.hpp"
+#include "PlaybackBuffer.hpp"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
 #include <CoreFoundation/CoreFoundation.h>
@@ -65,6 +67,8 @@ std::vector<CMDevice> devices() {
         d.blackhole_output = std::strstr(d.uid, "BlackHole") && d.output_channels == 2;
         d.hardware_input = d.input_channels && !virtualDevice &&
           !std::strstr(d.uid, "BlackHole") && !std::strstr(d.name, "Jump") && !std::strstr(d.name, "Parrot");
+        d.hardware_output = d.output_channels && !virtualDevice &&
+          !std::strstr(d.uid, "BlackHole") && !std::strstr(d.name, "Jump") && !std::strstr(d.name, "Parrot");
         result.push_back(d);
     }
     return result;
@@ -98,12 +102,53 @@ AudioUnit makeUnit() {
 }
 }
 
+struct CMPreview {
+    AudioUnit unit = nullptr;
+    AudioDeviceID device;
+    double rate;
+    cm::PlaybackBuffer buffer;
+    CMPreview(const float *samples, uint32_t count, AudioDeviceID output, double sampleRate, float volume)
+      : device(output), rate(sampleRate), buffer(samples, count, sampleRate, volume) {}
+    ~CMPreview() {
+        if (unit) {
+            AudioOutputUnitStop(unit);
+            AudioUnitUninitialize(unit);
+            AudioComponentInstanceDispose(unit);
+        }
+    }
+    static OSStatus render(void *context, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *,
+                           UInt32, UInt32 count, AudioBufferList *buffers) noexcept {
+        auto &preview = *static_cast<CMPreview *>(context);
+        bool silent = preview.buffer.finished();
+        for (UInt32 i = 0; i < count; ++i) {
+            float sample = preview.buffer.next();
+            for (UInt32 b = 0; b < buffers->mNumberBuffers; ++b) {
+                auto &buffer = buffers->mBuffers[b];
+                if (buffer.mData && (i + 1) * sizeof(float) <= buffer.mDataByteSize)
+                    static_cast<float *>(buffer.mData)[i] = sample;
+            }
+        }
+        preview.buffer.publish();
+        if (silent) *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        return noErr;
+    }
+};
+
 struct CMEngine {
     AudioUnit inputUnit = nullptr, outputUnit = nullptr;
     cm::Ring<16384> inputRing, outputRing;
     std::array<float, maxFrames> capture{};
     std::atomic<bool> running{false}, primed{false}, mute{false}, bypass{false}, gateOn{true};
     std::atomic<bool> highPassOn{false};
+    std::atomic<bool> levelingOn{false};
+    std::atomic<float> levelGainDB{0};
+    std::unique_ptr<cm::SoundCheck> soundCheck = std::make_unique<cm::SoundCheck>();
+    std::atomic<uint64_t> soundCheckCommand{0};
+    uint64_t soundCheckGeneration = 0;
+    std::atomic<uint64_t> soundCheckDropStart{0};
+    std::atomic<int> soundCheckState{CMSoundCheckIdle};
+    std::atomic<uint32_t> soundCheckSamples{0};
+    std::unique_ptr<CMPreview> preview;
     std::atomic<float> gateDB{-45}, inputDB{-100}, outputDB{-100}, speech{0};
     std::atomic<float> inputPeakDB{-100};
     std::atomic<uint64_t> inputClipped{0};
@@ -126,6 +171,11 @@ struct CMEngine {
         calibrationNoise.store(snapshot.noise_db, std::memory_order_relaxed);
         calibrationGate.store(snapshot.suggested_gate_db, std::memory_order_relaxed);
         calibrationState.store(snapshot.state, std::memory_order_release);
+    }
+    void publishSoundCheck() noexcept {
+        auto snapshot = soundCheck->snapshot();
+        soundCheckSamples.store(snapshot.samples, std::memory_order_relaxed);
+        soundCheckState.store(snapshot.state, std::memory_order_release);
     }
 
     static OSStatus captureCallback(void *context, AudioUnitRenderActionFlags *flags,
@@ -189,6 +239,7 @@ struct CMEngine {
         cm::ClockRecovery clock;
         cm::Calibration calibration;
         uint64_t clippingBaseline = 0, droppedBaseline = 0;
+        uint64_t soundDropBaseline = 0;
         const double target = outputRate * 0.030; // 30ms jitter/clock reservoir
         while (running.load(std::memory_order_acquire)) {
             float sample;
@@ -212,12 +263,23 @@ struct CMEngine {
                         // A newer Cancel/Begin remains pending for the next frame.
                         calibrationCommand.compare_exchange_strong(request, 0, std::memory_order_acq_rel);
                     }
+                    uint64_t soundRequest = soundCheckCommand.load(std::memory_order_acquire);
+                    int soundCommand = int(soundRequest & 3);
+                    if (soundCommand == 1) { soundCheck->begin(); soundDropBaseline = soundCheckDropStart.load(); }
+                    else if (soundCommand == 2) soundCheck->clear();
+                    if (soundCommand) {
+                        publishSoundCheck();
+                        soundCheckCommand.compare_exchange_strong(soundRequest, 0, std::memory_order_acq_rel);
+                    }
                     float probability = processor->process(frame.data(), result.data(), bypass.load(), gateOn.load(),
-                                                           gateDB.load(), highPassOn.load());
+                                                           gateDB.load(), highPassOn.load(), levelingOn.load());
                     speech.store(probability);
+                    levelGainDB.store(processor->levelGainDB(), std::memory_order_relaxed);
                     calibration.observe(processor->preGateDB(), probability,
                                         inputClipped.load() > clippingBaseline, inputDropped.load() > droppedBaseline);
                     publishCalibration(calibration.snapshot());
+                    soundCheck->append(processor->comparisonInput(), result.data(), inputDropped.load() > soundDropBaseline);
+                    publishSoundCheck();
                     // Correct independent input/output clock drift gradually.
                     // Limit to +/-0.5%; larger disruptions use bounded drops or
                     // silence/re-prime instead of an unbounded latency backlog.
@@ -234,6 +296,7 @@ struct CMEngine {
         }
     }
     void stop() {
+        preview.reset();
         // Stop/join callbacks before disposing buffers or resetting ring cursors.
         if (inputUnit) AudioOutputUnitStop(inputUnit);
         if (outputUnit) AudioOutputUnitStop(outputUnit);
@@ -247,6 +310,8 @@ struct CMEngine {
         inputPeakDB.store(-100);
         calibrationCommand.store(0); calibrationGeneration = 0; calibrationState.store(CMCalibrationIdle);
         calibrationFrames.store(0); calibrationNoise.store(-100); calibrationGate.store(-80);
+        soundCheck->clear(); soundCheckGeneration = 0; soundCheckCommand.store(0);
+        publishSoundCheck(); levelGainDB.store(0);
     }
     ~CMEngine() { stop(); }
 };
@@ -330,10 +395,16 @@ void cm_engine_set_controls(CMEngine *e, int mute, int bypass, int enabled, floa
 void cm_engine_set_high_pass(CMEngine *e, int enabled) {
     if (e) e->highPassOn.store(enabled != 0, std::memory_order_relaxed);
 }
+void cm_engine_set_leveling(CMEngine *e, int enabled) {
+    if (e) e->levelingOn.store(enabled != 0, std::memory_order_relaxed);
+}
 int cm_engine_begin_calibration(CMEngine *e) {
     if (!e || !e->running.load() || e->bypass.load()) return 0;
+    if (cm_engine_sound_check(e).state == CMSoundCheckRecording) return 0;
     int pending = int(e->calibrationCommand.load(std::memory_order_acquire) & 3);
     if (pending == 1 || (pending != 2 && e->calibrationState.load() == CMCalibrationCollecting)) return 0;
+    e->preview.reset();
+    e->mute.store(true, std::memory_order_relaxed);
     e->calibrationClipStart.store(e->inputClipped.load());
     e->calibrationDropStart.store(e->inputDropped.load());
     e->calibrationCommand.store((++e->calibrationGeneration << 2) | 1, std::memory_order_release);
@@ -351,10 +422,78 @@ CMCalibration cm_engine_calibration(CMEngine *e) {
     auto state = static_cast<CMCalibrationState>(e->calibrationState.load(std::memory_order_acquire));
     return {state, e->calibrationFrames.load(), e->calibrationNoise.load(), e->calibrationGate.load()};
 }
+int cm_engine_begin_sound_check(CMEngine *e) {
+    if (!e || !e->running.load() || e->bypass.load() || cm_engine_calibration(e).state == CMCalibrationCollecting) return 0;
+    if (cm_engine_sound_check(e).state == CMSoundCheckRecording) return 0;
+    e->preview.reset();
+    e->mute.store(true, std::memory_order_relaxed);
+    e->soundCheckDropStart.store(e->inputDropped.load());
+    e->soundCheckCommand.store((++e->soundCheckGeneration << 2) | 1, std::memory_order_release);
+    return 1;
+}
+void cm_engine_discard_sound_check(CMEngine *e) {
+    if (!e) return;
+    e->preview.reset();
+    e->soundCheckCommand.store((++e->soundCheckGeneration << 2) | 2, std::memory_order_release);
+}
+CMSoundCheck cm_engine_sound_check(CMEngine *e) {
+    if (!e) return {CMSoundCheckIdle, 0, cm::SoundCheck::capacity};
+    int pending = int(e->soundCheckCommand.load(std::memory_order_acquire) & 3);
+    if (pending == 1) return {CMSoundCheckRecording, 0, cm::SoundCheck::capacity};
+    if (pending == 2) return {CMSoundCheckIdle, 0, cm::SoundCheck::capacity};
+    auto state = static_cast<CMSoundCheckState>(e->soundCheckState.load(std::memory_order_acquire));
+    return {state, e->soundCheckSamples.load(), cm::SoundCheck::capacity};
+}
+void cm_engine_stop_playback(CMEngine *e) { if (e) e->preview.reset(); }
+void cm_engine_set_playback_volume(CMEngine *e, float volume) { if (e && e->preview) e->preview->buffer.setVolume(volume); }
+CMPlayback cm_engine_playback(CMEngine *e) {
+    if (!e || !e->preview) return {};
+    return {!e->preview->buffer.finished(), e->preview->buffer.position(), e->preview->buffer.total()};
+}
+int cm_engine_play_sound_check(CMEngine *e, int filtered, uint32_t device, float volume, char *error, size_t capacity) {
+    if (!e) return 0;
+    e->preview.reset();
+    try {
+        if (!e->running.load() || cm_engine_sound_check(e).state != CMSoundCheckReady)
+            throw std::runtime_error("Record a sound check while processing before playing it.");
+        if (cm_engine_calibration(e).state == CMCalibrationCollecting)
+            throw std::runtime_error("Finish calibration before playing a sound check.");
+        CMDevice output{};
+        for (const auto &candidate : devices()) if (candidate.id == device) output = candidate;
+        if (!output.hardware_output || output.blackhole_output)
+            throw std::runtime_error("Choose headphones or another hardware output for sound-check playback.");
+        if (output.sample_rate < 8000 || output.sample_rate > 192000)
+            throw std::runtime_error("Unsupported playback sample rate. Use 8–192 kHz.");
+        const float *audio = e->soundCheck->data(filtered != 0);
+        if (!audio) throw std::runtime_error("The sound check is not ready.");
+        e->mute.store(true, std::memory_order_relaxed);
+        auto preview = std::make_unique<CMPreview>(audio, cm::SoundCheck::capacity, device, output.sample_rate, volume);
+        preview->unit = makeUnit();
+        UInt32 on = 1, off = 0;
+        set(preview->unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &off, sizeof(off), "Disable playback input");
+        set(preview->unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &on, sizeof(on), "Enable sound-check output");
+        set(preview->unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof(device), "Select playback device");
+        auto playbackFormat = format(output.sample_rate, std::min(2u, output.output_channels));
+        set(preview->unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &playbackFormat, sizeof(playbackFormat), "Set playback format");
+        AURenderCallbackStruct render{CMPreview::render, preview.get()};
+        set(preview->unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &render, sizeof(render), "Set playback callback");
+        check(AudioUnitInitialize(preview->unit), "Initialize sound-check playback");
+        check(AudioOutputUnitStart(preview->unit), "Start sound-check playback");
+        e->preview = std::move(preview);
+        if (error && capacity) error[0] = 0;
+        return 1;
+    } catch (const std::exception &failure) {
+        if (error && capacity) std::snprintf(error, capacity, "%s", failure.what());
+        return 0;
+    } catch (...) {
+        if (error && capacity) std::snprintf(error, capacity, "Unable to play the sound check.");
+        return 0;
+    }
+}
 CMStats cm_engine_stats(CMEngine *e) {
     if (!e) return {};
     return {e->inputDB.load(), e->outputDB.load(), e->speech.load(), e->captured.load(), e->rendered.load(),
             e->processed.load(), e->inputDropped.load(), e->outputDropped.load(), e->underruns.load(),
-            e->outputRing.size(), e->callbackError.load(), e->inputPeakDB.load(), e->inputClipped.load()};
+            e->outputRing.size(), e->callbackError.load(), e->inputPeakDB.load(), e->inputClipped.load(), e->levelGainDB.load()};
 }
 }

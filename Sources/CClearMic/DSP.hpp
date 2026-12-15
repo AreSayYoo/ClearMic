@@ -11,6 +11,7 @@ extern "C" {
 
 namespace cm {
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
 static_assert(std::atomic<float>::is_always_lock_free);
 static_assert(std::atomic<bool>::is_always_lock_free);
 inline float db(float value) { return std::max(-100.f, 20.f * std::log10(std::max(value, 0.00001f))); }
@@ -157,11 +158,43 @@ public:
     }
 };
 
+// Gentle speech-aware gain riding, capped at +9/-12 dB, plus a -1 dBFS peak
+// ceiling. Quiet non-speech cannot request additional gain. Runs on the worker.
+class VoiceLeveler {
+    float gain = 1, mix = 0, limiter = 1;
+public:
+    void process(float *frame, bool enabled, float speech) noexcept {
+        double energy = 0;
+        for (int i = 0; i < 480; ++i) {
+            if (!std::isfinite(frame[i])) frame[i] = 0;
+            energy += double(frame[i]) * frame[i];
+        }
+        float rms = float(std::sqrt(energy / 480));
+        float desired = std::clamp(0.1f / std::max(rms, 0.00001f), 0.251189f, 2.818383f);
+        if (!enabled || speech < 0.6f || rms < 0.0031623f) desired = std::min(1.f, desired);
+        for (int i = 0; i < 480; ++i) {
+            float coefficient = desired < gain ? 0.0010411f : 0.000059522f;
+            if (desired == 1 && gain > 1) coefficient = 0.00020831f;
+            gain += (desired - gain) * coefficient;
+            mix += ((enabled ? 1.f : 0.f) - mix) * 0.004158f;
+            float leveled = frame[i] * gain;
+            float required = std::min(1.f, 0.891251f / std::max(std::abs(leveled), 0.00001f));
+            if (required < limiter) limiter = required;
+            else limiter += (1 - limiter) * 0.00020831f;
+            float blended = frame[i] * (1 - mix) + leveled * limiter * mix;
+            frame[i] = enabled ? std::clamp(blended, -0.891251f, 0.891251f) : blended;
+        }
+    }
+    float gainDB() const noexcept { return db(std::max(0.00001f, 1 + mix * (gain - 1))); }
+};
+
 class Processor {
     DenoiseState *state;
     Gate gate;
     HighPass highPass;
+    VoiceLeveler leveler;
     std::array<float, 480> scaled{}, cleaned{}, dryDelay{};
+    std::array<float, 480> comparisonDry{};
     float bypassMix = 0;
     float detectionDB = -100;
 public:
@@ -174,7 +207,10 @@ public:
     ~Processor() { rnnoise_destroy(state); }
     Processor(const Processor &) = delete;
     float preGateDB() const noexcept { return detectionDB; }
-    float process(const float *input, float *output, bool bypass, bool gateOn, float threshold, bool highPassOn = false) {
+    float levelGainDB() const noexcept { return leveler.gainDB(); }
+    const float *comparisonInput() const noexcept { return comparisonDry.data(); }
+    float process(const float *input, float *output, bool bypass, bool gateOn, float threshold,
+                  bool highPassOn = false, bool levelingOn = false) {
         for (int i = 0; i < 480; ++i)
             scaled[i] = highPass.process(safeSample(input[i]), highPassOn) * 32768.f;
         float speech = rnnoise_process_frame(state, cleaned.data(), scaled.data());
@@ -185,9 +221,11 @@ public:
         }
         detectionDB = db(float(std::sqrt(energy / 480)));
         gate.process(output, gateOn, threshold);
+        leveler.process(output, levelingOn, speech);
         // RNNoise uses an overlapping 20ms window, with one frame of latency.
         // Delay the dry path by one frame and crossfade to avoid bypass clicks.
         for (int i = 0; i < 480; ++i) {
+            comparisonDry[i] = dryDelay[i];
             bypassMix += ((bypass ? 1.f : 0.f) - bypassMix) * 0.004158f;
             output[i] = safeSample(output[i] * (1 - bypassMix) + dryDelay[i] * bypassMix);
             dryDelay[i] = safeSample(input[i]);

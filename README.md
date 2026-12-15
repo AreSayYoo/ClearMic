@@ -1,11 +1,13 @@
-# ClearMic 0.3
+# ClearMic 0.4
 
 A native Swift/SwiftUI macOS menu bar app for local microphone noise suppression.
 The app routes a chosen hardware input channel through RNNoise and an adjustable
 noise gate to BlackHole 2ch. Its optional **Use ClearMic as system microphone**
 control keeps the Mac’s default input on BlackHole while processing. It changes
 that default only after you opt in and start processing. It never changes default
-outputs, records audio, uploads audio, or starts capturing automatically.
+outputs, uploads audio, or starts capturing automatically. A sound check records
+ten seconds only when you click Record and keeps that comparison only in memory
+until discarded, stopped or quit.
 
 ## Install and update with Homebrew
 
@@ -95,16 +97,71 @@ inside the ZIP does not carry that metadata.
    breathing from speech at the same level.
 6. **Mute** zeros the signal at the output callback and drains buffered audio.
    **Bypass all filters** crossfades to the delayed original signal and bypasses
-   the high-pass filter, RNNoise and gate; mute still applies. **Stop** releases
+   the high-pass filter, RNNoise, gate and voice leveling; mute still applies. **Stop** releases
    both audio units and clears the queues. Starting is always manual, including
    after reconnect or sleep.
 
 ClearMic remembers the selected input UID and channel, gate threshold,
-gate-enabled setting and high-pass preference. It does not remember Start or
-Bypass. Input selection is explicit: connecting APM/AirPods or another device cannot replace your chosen
+gate-enabled setting, high-pass/leveling preferences, playback device and global
+mute shortcut preference. It does not remember Start, Bypass, playback volume or
+sound-check recordings. Input selection is explicit: connecting APM/AirPods or another device cannot replace your chosen
 mic. A disconnected input stays selected and is shown as unavailable; Start is
 disabled until it returns or you choose another device. A reconnect with a new
 Core Audio device ID is matched by its stable UID.
+
+## Hear and control your microphone
+
+Start, Stop and Mute stay visible above the scrolling settings panel.
+
+**Voice volume leveling** is optional and off initially. It gently boosts detected
+speech or reduces loud speech, aiming around −20 dBFS RMS within a +9/−12 dB gain
+range. Quiet non-speech cannot request an upward gain adjustment. Gain changes
+smoothly, and a −1 dBFS limiter controls high peaks while enabled. This happens
+after the gate, so room calibration still measures the noise before any leveling.
+The voice-gain readout shows its current adjustment. Compare it with your natural
+voice; voice detection and gain behavior still need listening tests on your mic.
+Leveling cannot repair distortion caused by excessive interface gain. Bypass
+skips both leveling and its limiter.
+
+**Global mute shortcut · ⌃⌥⌘M** is optional and off initially. Enable it to toggle
+ClearMic’s virtual-microphone mute with Control–Option–Command–M while another
+app is active. The menu bar icon shows the mute state. Holding the key fires once
+until release; conflicts reported by macOS leave the shortcut disabled with an
+explanation. The app registers this specific hotkey rather than monitoring or
+recording general keystrokes. During calibration or sound-check recording it
+keeps output muted. During sample playback it stops playback and keeps the
+meeting mic muted; a later deliberate press can unmute it.
+The shortcut controls ClearMic’s output. Confirm your meeting app uses BlackHole
+for that mute to apply; applications capturing another mic have their own controls.
+
+**Sound check** compares your original and processed voice:
+
+1. Start processing, turn off Bypass, and choose the filters you want to compare.
+2. Click **Record 10-second test** and speak normally. This explicitly records
+   the next ten seconds of processed audio frames. ClearMic mutes the meeting
+   microphone first and leaves it muted after recording. It retains aligned
+   original and filtered mono samples in memory; no file is saved or uploaded.
+3. Choose a physical **Playback device**—headphones are recommended. No playback
+   device is chosen automatically. Set its app-only playback volume (initially
+   40%), then use **Play Original** and **Play Filtered** at the same volume.
+4. Use **Stop playback** or **Discard** when finished. Unmute the meeting mic
+   manually when ready. Stop or Quit also clears the stored comparison.
+
+Playback goes to a separate audio unit pinned to the selected hardware device.
+Virtual/aggregate outputs, including BlackHole and Jump virtual audio, cannot be
+chosen for playback. The Mac’s default output and system volume are unchanged.
+Playback stops if the selected output disconnects, changes rate or stalls.
+The meeting mic stays muted during playback, including when pressing its global
+mute key; that key stops playback instead of unexpectedly unmuting the mic.
+
+The comparison contains ClearMic’s processing before its final mute, not any
+additional filtering/compression performed by a meeting app or the remote end.
+Filters are held while recording. Changing a filter afterward discards the old
+comparison so it cannot be mistaken for the new settings. Input dropouts reject
+the recording rather than exposing a partial clip. Calibration and sound-check
+recording/playback cannot run over each other. A clip stays only in memory while
+processing is active; Discard hides it immediately and queues clearing on the
+worker, and Stop joins the worker and clears the buffers.
 
 ## Tune the NT1 signal
 
@@ -186,6 +243,8 @@ Chosen interface + channel (device-native sample rate)
   → pre-gate level statistics for explicit room-noise calibration
   → noise gate: RMS threshold, 5 dB hysteresis, 150 ms hold,
                 5 ms attack, 100 ms release
+  → optional speech-aware voice leveling and peak limiting
+  → optional explicit sound-check capture (aligned raw + filtered, pre-mute)
   → windowed-sinc conversion to BlackHole’s existing sample rate
   → bounded SPSC output ring, clock-drift recovery
   → AUHAL output callback: mute + dual-mono duplication
@@ -252,6 +311,12 @@ clamping, filter frequency response/DC rejection, smooth toggling, dry Bypass,
 calibration statistics and rejection cases. Worker integration tests verify
 calibration completion, immediate command visibility, cancellation/restart,
 explicit gate application and preservation of mute.
+Voice-tool checks cover bounded speech gain, quiet non-speech, peak limiting,
+disabled/Bypass behavior, comparison alignment/capacity/discard, playback rate
+conversion, fades, volume and silence after completion. Actual worker and preview
+callbacks are tested with synthetic samples. Swift tests inject a fake shortcut
+backend for opt-in, conflicts, cleanup and stale events; a press/release latch
+test prevents held-key repetition. Tests do not register a real global hotkey.
 
 Optional memory/undefined-behavior checks on a normal local developer session:
 
@@ -297,6 +362,14 @@ With headphones and a local recorder that can choose BlackHole 2ch:
    a quiet room, apply the suggestion, unmute and check soft speech. Repeat with
    deliberate speech during calibration to check rejection guidance. Confirm
    Stop/Cancel never cause an unexpected unmute.
+8. Enable voice leveling and compare quiet/loud speech using a sound check with
+   headphones. Verify both samples are audible, playback stays on the chosen
+   device, the meeting mic remains muted, and Discard/Stop clear the clip. Test
+   playback device disconnect and rate changes without a default-output change.
+9. Explicitly enable the global mute shortcut and test it from your meeting app
+   and other normal applications. Hold/release it to confirm a single toggle per
+   press. Check conflict reporting, disabling it, and pressing it during private
+   recording/playback. Actual macOS event delivery remains a manual check.
 
 ## Jump Desktop acceptance test — still required
 
@@ -322,8 +395,8 @@ development session; the new behavior still needs hardware/Jump verification.
 
 This is an MVP for evaluating the pipeline with your hardware. RNNoise is not
 guaranteed to remove breaths, competing voices or every keyboard transient.
-There is no echo cancellation, automatic gain control, compressor, global
-hotkey, auto-start, virtual driver of our own, or cloud processing. Disable extra
+There is no echo cancellation, automatic processing at login, advanced compressor
+rack, virtual driver of our own, or cloud processing. Disable extra
 noise filtering in the receiving application during comparisons if its controls
 allow it, so you can hear ClearMic’s contribution.
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Minimum macOS")
-project(ClearMicCore VERSION 0.3.0 LANGUAGES C CXX)
+project(ClearMicCore VERSION 0.4.0 LANGUAGES C CXX)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 17)
 option(CLEARMIC_SANITIZE "Enable address and undefined behavior sanitizers" OFF)
@@ -34,12 +34,18 @@ target_include_directories(clearmic-tuning-tests PRIVATE Sources/CClearMic)
 target_link_libraries(clearmic-tuning-tests PRIVATE clearmic)
 add_test(NAME microphone-tuning COMMAND clearmic-tuning-tests)
 set_tests_properties(microphone-tuning PROPERTIES TIMEOUT 10)
+add_executable(clearmic-voice-tests Tests/VoiceToolsTests.cpp)
+target_include_directories(clearmic-voice-tests PRIVATE Sources/CClearMic)
+target_link_libraries(clearmic-voice-tests PRIVATE clearmic)
+add_test(NAME voice-tools COMMAND clearmic-voice-tests)
+set_tests_properties(voice-tools PROPERTIES TIMEOUT 15)
 
 # Compile the production Swift selection/routing service with a fake backend.
 # This test never calls the real default-device writer or requires a desktop.
 set(DEVICE_TEST_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/Sources/ClearMic/AudioDevice.swift
   ${CMAKE_CURRENT_SOURCE_DIR}/Sources/ClearMic/SystemMicrophone.swift
+  ${CMAKE_CURRENT_SOURCE_DIR}/Sources/ClearMic/GlobalMuteShortcut.swift
   ${CMAKE_CURRENT_SOURCE_DIR}/Tests/DeviceRoutingTests.swift)
 set(DEVICE_TEST_BINARY ${CMAKE_CURRENT_BINARY_DIR}/clearmic-device-tests)
 add_custom_command(OUTPUT ${DEVICE_TEST_BINARY}
@@ -47,7 +53,7 @@ add_custom_command(OUTPUT ${DEVICE_TEST_BINARY}
   COMMAND xcrun swiftc -swift-version 5 -parse-as-library
     -target ${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${CMAKE_OSX_DEPLOYMENT_TARGET}
     -module-cache-path ${CMAKE_CURRENT_BINARY_DIR}/swift-test-cache
-    -framework Foundation -framework CoreAudio ${DEVICE_TEST_SOURCES} -o ${DEVICE_TEST_BINARY}
+    -framework Foundation -framework CoreAudio -framework Carbon ${DEVICE_TEST_SOURCES} -o ${DEVICE_TEST_BINARY}
   DEPENDS ${DEVICE_TEST_SOURCES} VERBATIM)
 add_custom_target(clearmic-device-test-build ALL DEPENDS ${DEVICE_TEST_BINARY})
 add_test(NAME device-routing COMMAND ${DEVICE_TEST_BINARY})

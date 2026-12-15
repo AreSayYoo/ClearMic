@@ -8,6 +8,7 @@ import CClearMic
 final class AppModel: ObservableObject {
     private let engine: OpaquePointer?
     private let systemMicrophone = SystemMicrophoneRouting()
+    private let globalMuteShortcut = GlobalMuteShortcut()
     private var timer: AnyCancellable?
     private var terminationObserver: AnyCancellable?
     private var quitting = false
@@ -21,6 +22,9 @@ final class AppModel: ObservableObject {
     private var startGeneration = 0
     private var clippingWarningUntil = Date.distantPast
     private var lastClippedSamples: UInt64 = 0
+    private var activePlaybackDevice: AudioDevice?
+    private var lastPlaybackSamples: UInt32 = 0
+    private var lastPlaybackAt = Date()
     @Published var devices: [AudioDevice] = []
     @Published private(set) var inputSelection = InputSelection() {
         didSet {
@@ -53,18 +57,42 @@ final class AppModel: ObservableObject {
     @Published var message = "Choose your microphone, then start."
     @Published var errorMessage: String?
     @Published var muted = false { didSet { pushControls() } }
-    @Published var bypass = false { didSet { pushControls() } }
-    @Published var gateEnabled = true { didSet { pushControls(); UserDefaults.standard.set(gateEnabled, forKey: "gateEnabled") } }
-    @Published var threshold: Double = -45 { didSet { pushControls(); UserDefaults.standard.set(threshold, forKey: "threshold") } }
+    @Published var bypass = false { didSet { pushControls(); invalidateSoundCheck() } }
+    @Published var gateEnabled = true { didSet { pushControls(); UserDefaults.standard.set(gateEnabled, forKey: "gateEnabled"); invalidateSoundCheck() } }
+    @Published var threshold: Double = -45 { didSet { pushControls(); UserDefaults.standard.set(threshold, forKey: "threshold"); invalidateSoundCheck() } }
     @Published var highPassEnabled = false {
         didSet {
             pushControls()
             UserDefaults.standard.set(highPassEnabled, forKey: "highPassEnabled")
+            invalidateSoundCheck()
             if oldValue != highPassEnabled && running {
                 cancelCalibration()
                 calibrationNote = "Filter changed. Calibrate again for the new setting."
             }
         }
+    }
+    @Published var levelingEnabled = false {
+        didSet { pushControls(); UserDefaults.standard.set(levelingEnabled, forKey: "levelingEnabled"); invalidateSoundCheck() }
+    }
+    @Published var levelGainDB: Float = 0
+    @Published var muteShortcutEnabled = false {
+        didSet {
+            UserDefaults.standard.set(muteShortcutEnabled, forKey: "muteShortcutEnabled")
+            if oldValue != muteShortcutEnabled { configureMuteShortcut() }
+        }
+    }
+    @Published var shortcutError: String?
+    @Published var soundCheck = CMSoundCheck()
+    @Published var soundCheckNote: String?
+    @Published var playbackPlaying = false
+    @Published var playbackUID = "" {
+        didSet {
+            if oldValue != playbackUID { stopSoundPlayback() }
+            UserDefaults.standard.set(playbackUID, forKey: "playbackUID")
+        }
+    }
+    @Published var playbackVolume: Double = 0.4 {
+        didSet { cm_engine_set_playback_volume(engine, Float(playbackVolume)) }
     }
     @Published var inputPeakDB: Float = -100
     @Published var showClippingWarning = false
@@ -80,8 +108,23 @@ final class AppModel: ObservableObject {
     var outputs: [AudioDevice] { devices.filter(\.isBlackHole) }
     var selectedInput: AudioDevice? { inputSelection.device(in: inputs) }
     var selectedOutput: AudioDevice? { outputs.first { $0.uid == outputUID } }
+    var playbackDevices: [AudioDevice] { devices.filter(\.isHardwareOutput) }
+    var selectedPlayback: AudioDevice? { playbackDevices.first { $0.uid == playbackUID } }
     var canStart: Bool { engine != nil && selectedInput != nil && selectedOutput != nil && !starting && !needsSystemRestore }
     var isCalibrating: Bool { calibration.state == CMCalibrationCollecting }
+    var isSoundRecording: Bool { soundCheck.state == CMSoundCheckRecording }
+    var privateTestActive: Bool { isCalibrating || isSoundRecording || playbackPlaying }
+    var soundCheckStatus: String {
+        if let soundCheckNote { return soundCheckNote }
+        switch soundCheck.state {
+        case CMSoundCheckRecording: return "Speak normally for ten seconds. ClearMic output stays muted."
+        case CMSoundCheckReady:
+            return "Sample ready. Choose headphones, then compare Original and Filtered. " +
+                (muted ? "ClearMic output is muted." : "Playback will mute ClearMic output.")
+        case CMSoundCheckInterrupted: return "Recording was interrupted. Check the audio device and record again."
+        default: return "Record a ten-second local comparison. Kept only in memory until Discard, Stop or Quit."
+        }
+    }
     var calibrationStatus: String {
         if let calibrationNote { return calibrationNote }
         switch calibration.state {
@@ -105,6 +148,9 @@ final class AppModel: ObservableObject {
         outputUID = UserDefaults.standard.string(forKey: "outputUID") ?? ""
         useSystemMicrophone = UserDefaults.standard.bool(forKey: "useSystemMicrophone")
         highPassEnabled = UserDefaults.standard.bool(forKey: "highPassEnabled")
+        levelingEnabled = UserDefaults.standard.bool(forKey: "levelingEnabled")
+        muteShortcutEnabled = UserDefaults.standard.bool(forKey: "muteShortcutEnabled")
+        playbackUID = UserDefaults.standard.string(forKey: "playbackUID") ?? ""
         if UserDefaults.standard.object(forKey: "threshold") != nil {
             threshold = min(-10, max(-80, UserDefaults.standard.double(forKey: "threshold")))
         }
@@ -114,6 +160,7 @@ final class AppModel: ObservableObject {
         refreshDevices()
         updateSystemInputStatus()
         pushControls()
+        configureMuteShortcut()
         if engine == nil { errorMessage = "ClearMic could not allocate its audio buffers." }
         timer = Timer.publish(every: 0.1, on: .main, in: .common).autoconnect().sink { [weak self] _ in
             self?.poll()
@@ -124,6 +171,7 @@ final class AppModel: ObservableObject {
     deinit {
         timer?.cancel()
         terminationObserver?.cancel()
+        globalMuteShortcut.disable()
         try? systemMicrophone.disable()
         cm_engine_destroy(engine)
     }
@@ -143,7 +191,8 @@ final class AppModel: ObservableObject {
             }
             return AudioDevice(id: d.id, uid: uid, name: name, inputs: Int(d.input_channels),
                                outputs: Int(d.output_channels), rate: d.sample_rate,
-                               isHardware: d.hardware_input != 0, isBlackHole: d.blackhole_output != 0)
+                               isHardware: d.hardware_input != 0, isBlackHole: d.blackhole_output != 0,
+                               isHardwareOutput: d.hardware_output != 0)
         }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if found != devices { devices = found }
         if !running && !starting {
@@ -154,9 +203,65 @@ final class AppModel: ObservableObject {
     func pushControls() {
         cm_engine_set_controls(engine, muted ? 1 : 0, bypass ? 1 : 0, gateEnabled ? 1 : 0, Float(threshold))
         cm_engine_set_high_pass(engine, highPassEnabled ? 1 : 0)
+        cm_engine_set_leveling(engine, levelingEnabled ? 1 : 0)
+    }
+    private func configureMuteShortcut() {
+        if !muteShortcutEnabled { globalMuteShortcut.disable(); shortcutError = nil; return }
+        do { try globalMuteShortcut.enable { [weak self] in self?.toggleMute() }; shortcutError = nil }
+        catch {
+            muteShortcutEnabled = false
+            shortcutError = error.localizedDescription
+        }
+    }
+    func toggleMute() {
+        if privateTestActive {
+            stopSoundPlayback()
+            muted = true
+        } else { muted.toggle() }
+    }
+    func beginSoundCheck() {
+        guard running, !bypass, !isCalibrating, !isSoundRecording else { return }
+        stopSoundPlayback()
+        muted = true
+        soundCheckNote = nil
+        guard cm_engine_begin_sound_check(engine) != 0 else {
+            soundCheckNote = "Finish calibration and turn off Bypass before recording a test."
+            return
+        }
+        soundCheck = cm_engine_sound_check(engine)
+    }
+    func discardSoundCheck() {
+        stopSoundPlayback()
+        cm_engine_discard_sound_check(engine)
+        soundCheck = CMSoundCheck()
+        soundCheckNote = muted ? "Sample discarded. ClearMic output is still muted." : "Sample discarded."
+    }
+    private func invalidateSoundCheck() {
+        guard soundCheck.state != CMSoundCheckIdle else { return }
+        discardSoundCheck()
+        soundCheckNote = "Filters changed. Record a new comparison with these settings."
+    }
+    func playSoundCheck(filtered: Bool) {
+        guard running, !isCalibrating, soundCheck.state == CMSoundCheckReady, let device = selectedPlayback else { return }
+        stopSoundPlayback()
+        muted = true
+        var error = [CChar](repeating: 0, count: 1024)
+        let ok = cm_engine_play_sound_check(engine, filtered ? 1 : 0, device.id, Float(playbackVolume), &error, error.count)
+        guard ok != 0 else { soundCheckNote = String(cString: error); return }
+        activePlaybackDevice = device
+        lastPlaybackSamples = 0; lastPlaybackAt = Date()
+        playbackPlaying = true
+        soundCheckNote = filtered ? "Playing the filtered sample. ClearMic output is muted." : "Playing the original sample. ClearMic output is muted."
+    }
+    func stopSoundPlayback() {
+        cm_engine_stop_playback(engine)
+        activePlaybackDevice = nil
+        playbackPlaying = false
+        soundCheckNote = nil
     }
     func beginCalibration() {
-        guard running, !bypass, !isCalibrating else { return }
+        guard running, !bypass, !isCalibrating, !isSoundRecording else { return }
+        stopSoundPlayback()
         muted = true
         calibrationNote = nil
         guard cm_engine_begin_calibration(engine) != 0 else {
@@ -171,7 +276,7 @@ final class AppModel: ObservableObject {
         calibrationNote = "Calibration cancelled. Output stays muted; unmute when ready."
     }
     func applyCalibration() {
-        guard running, !bypass, calibration.state == CMCalibrationReady else { return }
+        guard running, !bypass, !isSoundRecording, calibration.state == CMCalibrationReady else { return }
         threshold = Double(calibration.suggested_gate_db)
         gateEnabled = true
         calibrationNote = "Suggested gate applied. Unmute when ready and check soft speech."
@@ -224,6 +329,8 @@ final class AppModel: ObservableObject {
         do { try systemMicrophone.disable() }
         catch { restoreError = error.localizedDescription }
         cm_engine_stop(engine)
+        activePlaybackDevice = nil; playbackPlaying = false
+        soundCheck = CMSoundCheck(); soundCheckNote = nil
         running = false
         activeInput = nil; activeOutput = nil
         inputDB = -100; outputDB = -100; queuedMS = 0
@@ -279,6 +386,18 @@ final class AppModel: ObservableObject {
         lastClippedSamples = inputClippedSamples
         showClippingWarning = Date() < clippingWarningUntil
         calibration = cm_engine_calibration(engine)
+        soundCheck = cm_engine_sound_check(engine)
+        levelGainDB = stats.level_gain_db
+        if playbackPlaying {
+            let playback = cm_engine_playback(engine)
+            if playback.samples != lastPlaybackSamples { lastPlaybackAt = Date(); lastPlaybackSamples = playback.samples }
+            if playback.playing == 0 { stopSoundPlayback() }
+            else if let output = activePlaybackDevice,
+                    cm_device_unchanged(output.id, output.rate) == 0 || Date().timeIntervalSince(lastPlaybackAt) > 2 {
+                stopSoundPlayback()
+                soundCheckNote = "Playback stopped because its audio device changed or stalled. Choose the device again."
+            }
+        }
         dropped = stats.input_dropped + stats.output_dropped
         underruns = stats.output_underruns
         queuedMS = Double(stats.output_queued) / (activeOutput?.rate ?? 48000) * 1000
@@ -350,10 +469,11 @@ struct LevelMeter: View {
     }
 }
 
-struct ClearMicView: View {
+struct ClearMicPanel: View {
     @EnvironmentObject private var model: AppModel
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: model.muted ? "mic.slash.fill" : "waveform.circle.fill")
                     .font(.system(size: 30)).foregroundStyle(model.running ? .green : .secondary)
@@ -365,6 +485,76 @@ struct ClearMicView: View {
                 Circle().fill(model.running ? Color.green : Color.gray).frame(width: 8, height: 8)
                     .accessibilityLabel(model.running ? "Running" : "Stopped")
             }
+            HStack {
+                Button(model.starting ? "Cancel" : (model.running ? "Stop" : "Start")) {
+                    if model.running || model.starting { model.stop() } else { model.start() }
+                }.buttonStyle(.borderedProminent)
+                    .disabled(!model.running && !model.starting && !model.canStart)
+                Toggle(isOn: $model.muted) {
+                    Label(model.muted ? "Muted" : "Mute", systemImage: model.muted ? "mic.slash.fill" : "mic.fill")
+                }.toggleStyle(.button).tint(.red).disabled(model.privateTestActive)
+                Spacer()
+                Button("Quit") { model.quit() }
+            }
+                Toggle("Global mute shortcut · ⌃⌥⌘M", isOn: $model.muteShortcutEnabled).font(.caption)
+                if let error = model.shortcutError {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                }
+            }.padding(20)
+            Divider()
+            ScrollView { ClearMicView() }
+        }.frame(width: 440, height: 680)
+    }
+}
+
+struct SoundCheckControls: View {
+    @EnvironmentObject private var model: AppModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Sound check").font(.headline)
+            HStack {
+                Button(model.isSoundRecording ? "Cancel recording" : "Record 10-second test") {
+                    if model.isSoundRecording { model.discardSoundCheck() } else { model.beginSoundCheck() }
+                }.disabled(!model.running || model.bypass || model.isCalibrating)
+                if model.soundCheck.state != CMSoundCheckIdle {
+                    Button("Discard") { model.discardSoundCheck() }
+                }
+            }
+            if model.isSoundRecording {
+                ProgressView(value: Double(model.soundCheck.samples), total: Double(max(1, model.soundCheck.total_samples)))
+            }
+            Text(model.soundCheckStatus).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.soundCheck.state == CMSoundCheckReady {
+                Picker("Playback device", selection: $model.playbackUID) {
+                    Text("Choose headphones…").tag("")
+                    if !model.playbackUID.isEmpty && model.selectedPlayback == nil {
+                        Text("Saved playback device unavailable").tag(model.playbackUID).disabled(true)
+                    }
+                    ForEach(model.playbackDevices) { Text($0.name).tag($0.uid) }
+                }
+                HStack {
+                    Text("Playback volume").font(.caption)
+                    Slider(value: $model.playbackVolume, in: 0...1).accessibilityLabel("Sound-check playback volume")
+                }
+                HStack {
+                    Button("Play Original") { model.playSoundCheck(filtered: false) }
+                        .disabled(model.selectedPlayback == nil || model.isCalibrating)
+                    Button("Play Filtered") { model.playSoundCheck(filtered: true) }
+                        .disabled(model.selectedPlayback == nil || model.isCalibrating)
+                    if model.playbackPlaying { Button("Stop playback") { model.stopSoundPlayback() } }
+                }
+                Text("Headphones recommended. Playback uses this device and volume only; your Mac’s output settings stay unchanged.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+struct ClearMicView: View {
+    @EnvironmentObject private var model: AppModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Input device", selection: $model.inputUID) {
                     Text("Choose a microphone…").tag("")
@@ -424,6 +614,11 @@ struct ClearMicView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Low rumble filter · 80 Hz high-pass", isOn: $model.highPassEnabled)
                     .disabled(model.isCalibrating)
+                Toggle("Voice volume leveling", isOn: $model.levelingEnabled)
+                if model.levelingEnabled && !model.bypass {
+                    Text(String(format: "Voice gain adjustment: %+.1f dB · peak limiting enabled", model.levelGainDB))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Noise gate · reduce quiet breathing", isOn: $model.gateEnabled)
                 HStack {
                     Text("Threshold").foregroundStyle(.secondary)
@@ -434,12 +629,12 @@ struct ClearMicView: View {
                 Toggle("Bypass all filters", isOn: $model.bypass).disabled(model.isCalibrating)
                 Text(model.bypass ? "Bypass sends the original microphone signal. Mute still applies." : "RNNoise runs offline. The optional high-pass filter reduces low rumble; raise the gate gently to preserve soft speech.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+            }.disabled(model.isCalibrating || model.isSoundRecording)
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Button(model.isCalibrating ? "Cancel calibration" : "Calibrate room noise") {
                         if model.isCalibrating { model.cancelCalibration() } else { model.beginCalibration() }
-                    }.disabled(!model.running || model.bypass)
+                    }.disabled(!model.running || model.bypass || model.isSoundRecording)
                     if model.isCalibrating {
                         ProgressView(value: Double(model.calibration.frames), total: 500).frame(width: 80)
                     }
@@ -448,20 +643,11 @@ struct ClearMicView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if model.calibration.state == CMCalibrationReady {
                     Button("Apply suggested \(Int(model.calibration.suggested_gate_db)) dB gate") { model.applyCalibration() }
-                        .disabled(!model.running || model.bypass)
+                        .disabled(!model.running || model.bypass || model.isSoundRecording)
                 }
             }
-            HStack {
-                Button(model.starting ? "Cancel" : (model.running ? "Stop" : "Start")) {
-                    if model.running || model.starting { model.stop() } else { model.start() }
-                }.buttonStyle(.borderedProminent)
-                    .disabled(!model.running && !model.starting && !model.canStart)
-                Toggle(isOn: $model.muted) {
-                    Label(model.muted ? "Muted" : "Mute", systemImage: model.muted ? "mic.slash.fill" : "mic.fill")
-                }.toggleStyle(.button).tint(.red).disabled(model.isCalibrating)
-                Spacer()
-                Button("Quit") { model.quit() }
-            }
+            Divider()
+            SoundCheckControls()
             Text(model.message).font(.caption).foregroundStyle(.secondary)
             if model.running {
                 Text("Queue \(Int(model.queuedMS)) ms · dropped \(model.dropped) · underrun \(model.underruns) samples")
@@ -489,13 +675,13 @@ struct ClearMicApp: App {
     @StateObject private var model = AppModel()
     var body: some Scene {
         MenuBarExtra {
-            ScrollView { ClearMicView().environmentObject(model) }.frame(width: 440, height: 680)
+            ClearMicPanel().environmentObject(model)
         } label: {
             Image(systemName: model.muted ? "mic.slash.fill" : (model.running ? "waveform" : "mic"))
                 .accessibilityLabel("ClearMic")
         }.menuBarExtraStyle(.window)
         Window("ClearMic", id: "dashboard") {
-            ScrollView { ClearMicView().environmentObject(model) }.frame(width: 440, height: 680)
+            ClearMicPanel().environmentObject(model)
         }.windowResizability(.contentSize)
             .commands {
                 CommandGroup(replacing: .appTermination) {

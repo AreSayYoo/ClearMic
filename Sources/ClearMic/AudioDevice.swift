@@ -9,6 +9,15 @@ struct AudioDevice: Identifiable, Equatable {
     let rate: Double
     let isHardware: Bool
     let isBlackHole: Bool
+    let isHardwareOutput: Bool
+
+    init(id: UInt32, uid: String, name: String, inputs: Int, outputs: Int, rate: Double,
+         isHardware: Bool, isBlackHole: Bool, isHardwareOutput: Bool = false) {
+        self.id = id; self.uid = uid; self.name = name
+        self.inputs = inputs; self.outputs = outputs; self.rate = rate
+        self.isHardware = isHardware; self.isBlackHole = isBlackHole
+        self.isHardwareOutput = isHardwareOutput
+    }
 }
 
 // An explicit selection survives device-list changes, including an empty list

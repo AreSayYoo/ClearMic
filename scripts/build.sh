@@ -20,7 +20,7 @@ xcrun swiftc -swift-version 5 -O -parse-as-library \
   -I "$ROOT/Sources/CClearMic/include" -L "$BUILD" \
   -lclearmic -lrnnoise -lc++ \
   -framework SwiftUI -framework AppKit -framework AVFoundation \
-  -framework CoreAudio -framework AudioToolbox -framework CoreFoundation \
+  -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework Carbon \
   "$ROOT/Sources/ClearMic/"*.swift -o "$APP/Contents/MacOS/ClearMic"
 cp "$ROOT/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/ThirdParty/rnnoise/COPYING" "$APP/Contents/Resources/RNNoise-LICENSE.txt"
